@@ -1,0 +1,15 @@
+# Rank 0 sends tag 7; rank 1 receives tag 9 and blocks; everyone else reaches the barrier.
+# Expected: a deadlock between rank 1 (needs rank 0) and rank 0 (needs rank 1 at the barrier), with
+# a tag-mismatch hint, and the queue view showing the unexpected tag-7 message next to the tag-9 receive.
+ranks: 4
+flags: --msgq
+cmd: -continue
+cmd: interrupt
+cmd: deadlock
+cmd: queues
+expect: DEADLOCK
+expect: tag 9
+expect: tag mismatch?
+expect: rank 1: blocked in MPI_Recv
+expect: posted recv  <- 0    tag 9
+expect: unexpected   <- 0    tag 7

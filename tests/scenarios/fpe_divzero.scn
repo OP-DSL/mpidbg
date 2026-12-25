@@ -1,0 +1,11 @@
+# Rank 3 divides by zero. Expected: SIGFPE on rank 3 at the dividing line.
+# ARM has no trap for an integer division by zero (the result is 0), so there is nothing to catch there.
+arch: x86_64
+ranks: 4
+flags: --msgq
+cmd: -continue
+cmd: ranks
+cmd: bt
+expect: [3]: FAULT stopped in ratio (fpe_divzero.c:4) — SIGFPE
+expect: Focus: $faulting [3]
+expect: ratio (fpe_divzero.c:4) — 1 rank(s) [3]

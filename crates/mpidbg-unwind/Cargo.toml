@@ -1,0 +1,19 @@
+[package]
+name = "mpidbg-unwind"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mpidbg-protocol.workspace = true
+gimli.workspace = true
+object.workspace = true
+addr2line.workspace = true
+cpp_demangle.workspace = true
+rustc-demangle.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+mpidbg-core.workspace = true

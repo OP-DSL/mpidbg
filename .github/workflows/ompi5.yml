@@ -1,0 +1,61 @@
+# Open MPI 5 (the version on the main HPC test clusters) is not packaged for Ubuntu, so it is built from source and
+# cached. Runs nightly and on demand, not on every push.
+name: Open MPI 5
+
+on:
+  schedule:
+    - cron: "27 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  OMPI_VERSION: "5.0.11"
+
+jobs:
+  ompi5:
+    name: Open MPI 5.0 from source (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ompi5
+
+      - name: Install gdb and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdb gcc gfortran make bzip2 curl
+      - run: sudo sysctl -w kernel.yama.ptrace_scope=0
+
+      - name: Cache Open MPI ${{ env.OMPI_VERSION }}
+        id: cache-ompi
+        uses: actions/cache@v6
+        with:
+          path: ~/ompi5
+          key: ompi-${{ env.OMPI_VERSION }}-ubuntu-24.04-v1
+      - name: Build Open MPI ${{ env.OMPI_VERSION }}
+        if: steps.cache-ompi.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "https://download.open-mpi.org/release/open-mpi/v5.0/openmpi-${OMPI_VERSION}.tar.bz2" | tar xj
+          cd "openmpi-${OMPI_VERSION}"
+          ./configure --prefix="$HOME/ompi5" --disable-man-pages > /tmp/configure.log 2>&1 || { tail -40 /tmp/configure.log; exit 1; }
+          make -j"$(nproc)" > /tmp/make.log 2>&1 || { tail -40 /tmp/make.log; exit 1; }
+          make install > /tmp/install.log 2>&1
+
+      - name: Put Open MPI 5 on PATH
+        run: |
+          echo "$HOME/ompi5/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$HOME/ompi5/lib" >> "$GITHUB_ENV"
+          echo "OPAL_PREFIX=$HOME/ompi5" >> "$GITHUB_ENV"
+      - run: mpirun --version | head -2
+      - name: Build mpidbg
+        run: cargo build --bins
+      - name: Scenario suite
+        run: ./tests/run_scenarios.sh -v
+      - name: Message queues and deadlock analysis (uses Open MPI's own mqs plugin)
+        run: MPIDBG_REQUIRE_MQS=1 ./tests/e2e_msgq_deadlock.sh

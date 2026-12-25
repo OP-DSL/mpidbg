@@ -1,0 +1,54 @@
+{
+ "must-localparametermismatch-recvcount-negative-gatherv": {
+  "label": "NOK",
+  "reason": "upstream header says OK but the program passes a negative count to MPI_Gatherv (description) and aborts with MPI_ERR_COUNT"
+ },
+ "parcoach-mem-funcs-nobuiltin-OK": {
+  "label": "NOK",
+  "reason": "upstream header says OK, but MPI_Comm_rank writes the rank into 'a' through an aliased pointer, so rank 0 skips the second MPI_Barrier that rank 1 enters: a real deadlock (hand-checked)"
+ },
+ "must-graph-create-OK": {
+  "label": "OK",
+  "reason": "name and description say correct; header is a 'dummy ERROR CallOrdering' placeholder"
+ },
+ "must-rma-winoverlap-OK": {
+  "label": "OK",
+  "reason": "name and description say overlapping windows are allowed; header is a 'dummy ERROR' placeholder"
+ },
+ "must-nbr-alltoallw-OK": {
+  "label": "OOS",
+  "reason": "upstream label contradictory: name -OK, header ERROR CallOrdering, description 'not called by all processes'; completes on Open MPI; needs manual review"
+ },
+ "clang-tidy-array-deref-NOK": {
+  "label": "OOS",
+  "reason": "defect has no runtime effect under Open MPI (program ends 'completed', exit 0); detecting it needs a correctness checker (MUST-style), not a crash/hang debugger"
+ },
+ "clang-tidy-double-nonblocking-NOK": {
+  "label": "OOS",
+  "reason": "defect has no runtime effect under Open MPI (program ends 'completed', exit 0); detecting it needs a correctness checker (MUST-style), not a crash/hang debugger"
+ },
+ "must-dtype-selfoverlapped-NOK": {
+  "label": "OOS",
+  "reason": "defect has no runtime effect under Open MPI (program ends 'completed', exit 0); detecting it needs a correctness checker (MUST-style), not a crash/hang debugger"
+ },
+ "must-dtype-struct-NOK": {
+  "label": "OOS",
+  "reason": "defect has no runtime effect under Open MPI (program ends 'completed', exit 0); detecting it needs a correctness checker (MUST-style), not a crash/hang debugger"
+ },
+ "must-dtype-struct-offset-NOK": {
+  "label": "OOS",
+  "reason": "defect has no runtime effect under Open MPI (program ends 'completed', exit 0); detecting it needs a correctness checker (MUST-style), not a crash/hang debugger"
+ },
+ "must-dtype-struct-size-NOK": {
+  "label": "OOS",
+  "reason": "defect has no runtime effect under Open MPI (program ends 'completed', exit 0); detecting it needs a correctness checker (MUST-style), not a crash/hang debugger"
+ },
+ "must-rma-no-precede-fence-NOK": {
+  "label": "OOS",
+  "reason": "defect has no runtime effect under Open MPI (program ends 'completed', exit 0); detecting it needs a correctness checker (MUST-style), not a crash/hang debugger"
+ },
+ "must-rma-no-succeed-fence-NOK": {
+  "label": "OOS",
+  "reason": "defect has no runtime effect under Open MPI (program ends 'completed', exit 0); detecting it needs a correctness checker (MUST-style), not a crash/hang debugger"
+ }
+}

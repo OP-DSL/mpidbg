@@ -1,0 +1,12 @@
+# Rank 2 dereferences NULL. Expected: the fault is caught and the other ranks are paused (nothing
+# left running); focus jumps to the faulting rank; its stack names the faulting function and line.
+ranks: 4
+flags: --msgq
+cmd: -continue
+cmd: ranks
+cmd: bt
+expect: [2]: FAULT stopped in corrupt (segv_null.c:4) — SIGSEGV: Segmentation fault (addr=0x0
+expect: Focus: $faulting [2] | Stopped: [0-3] | Running: [] | Faulting: [2]
+expect: corrupt (segv_null.c:4) — 1 rank(s) [2]
+refuse: [0]: FAULT
+refuse: [3]: FAULT

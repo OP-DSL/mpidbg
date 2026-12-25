@@ -1,0 +1,12 @@
+# Every rank receives before sending. Expected: a 4-rank wait-for cycle naming each receive; queues
+# show 4 posted receives and nothing unexpected.
+ranks: 4
+flags: --msgq
+cmd: -continue
+cmd: interrupt
+cmd: deadlock
+cmd: queues
+expect: DEADLOCK: 4 ranks can never proceed: [0-3]
+expect: cycle #1 (4 ranks): 0 -> 3 -> 2 -> 1 -> 0
+expect: 0 waits on 3    MPI_Recv <- 3 tag 0 (MPI_COMM_WORLD)
+expect: 0 pending sends, 4 posted receives, 0 unexpected

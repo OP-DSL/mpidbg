@@ -1,0 +1,15 @@
+[package]
+name = "mpidbg-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mpidbg-protocol.workspace = true
+mpidbg-core.workspace = true
+mpidbg-coord.workspace = true
+tokio.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+anyhow.workspace = true

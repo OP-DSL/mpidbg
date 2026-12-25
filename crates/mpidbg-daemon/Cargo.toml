@@ -1,0 +1,27 @@
+[package]
+name = "mpidbg-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "mpidbg-daemon"
+path = "src/main.rs"
+
+[dependencies]
+mpidbg-protocol.workspace = true
+mpidbg-core.workspace = true
+mpidbg-gdbmi.workspace = true
+mpidbg-unwind.workspace = true
+mpidbg-coord.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+libc.workspace = true

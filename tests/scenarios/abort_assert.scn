@@ -1,0 +1,12 @@
+# Rank 1 fails an assert(). Expected: SIGABRT attributed to rank 1 only; the stack shows the user's
+# function that called assert, not just libc internals.
+ranks: 4
+flags: --msgq
+cmd: -continue
+cmd: ranks
+cmd: bt
+# The libc frame that raises the signal differs by glibc (raise, pthread_kill, ...): only require the signal.
+expect-re: \[1\]: FAULT stopped in .* — SIGABRT: Aborted
+expect: Faulting: [1] | Exited: []
+expect: check_invariant (abort_assert.c:4) — 1 rank(s) [1]
+expect: __assert_fail

@@ -1,0 +1,25 @@
+# The split-pane TUI on 16 ranks: stop at a breakpoint, see the per-rank sparkline, one key to focus the outlier.
+title: mpidbg: which of 16 ranks went wrong?
+size: 150x40
+mode: tui
+build: tests/mpi_fixtures/rank_outlier.c
+cmd: {bin}/mpidbg run -- mpirun -np 16 ./rank_outlier
+---
+wait: 16 ranks /
+pause: 2
+keys: :
+type: break rank_outlier.c:37
+wait: Breakpoint #
+pause: 1
+keys: c
+wait: Focus: $all [16 stopped
+pause: 2
+key: tab
+key: tab
+select-row: residual
+pause: 2
+keys: o
+wait: Defined $outliers
+pause: 2
+freeze:
+keys: q

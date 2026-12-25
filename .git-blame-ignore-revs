@@ -1,0 +1,4 @@
+# Formatting-only commits: git config blame.ignoreRevsFile .git-blame-ignore-revs
+# (GitHub honours this file automatically)
+0b7646df86f44b1653f38c0365d780d5e4f8ac33  # cargo fmt --all
+76bb3aa2bdbf1133dea0a738ac4aa487cad9000b  # cargo fmt: rustfmt the files committed unformatted in 63b15a8

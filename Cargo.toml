@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mpidbg-protocol",
+    "crates/mpidbg-core",
+    "crates/mpidbg-gdbmi",
+    "crates/mpidbg-unwind",
+    "crates/mpidbg-daemon",
+    "crates/mpidbg-coord",
+    "crates/mpidbg-tui",
+    "crates/mpidbg-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+# The oldest toolchain the workspace was built and unit-tested with (Cargo.lock's dependencies need 1.90 too).
+# Raising it: also change `depends_on("rust@...")` in packaging/spack.
+rust-version = "1.90"
+license = "Apache-2.0"
+description = "Open-source scalable parallel debugger for MPI, OpenMP, Python, CUDA, and ROCm on HPC clusters"
+repository = "https://github.com/OP-DSL/mpidbg"
+keywords = ["mpi", "hpc", "debugger", "gdb", "slurm"]
+categories = ["development-tools::debugging", "command-line-utilities"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+bincode = "1.3"
+lz4_flex = { version = "0.14", default-features = false, features = ["safe-encode", "safe-decode", "frame"] }
+roaring = { version = "0.12", features = ["serde"] }
+tokio = { version = "1.40", features = ["rt-multi-thread", "net", "process", "io-util", "sync", "time", "signal", "macros"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+bytes = "1.7"
+clap = { version = "4.5", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
+gimli = "0.34"
+object = { version = "0.41", default-features = false, features = ["read_core", "elf", "std"] }
+addr2line = "0.27"
+cpp_demangle = "0.6"
+rustc-demangle = "0.1"
+libc = "0.2"
+
+mpidbg-protocol = { path = "crates/mpidbg-protocol" }
+mpidbg-core = { path = "crates/mpidbg-core" }
+mpidbg-gdbmi = { path = "crates/mpidbg-gdbmi" }
+mpidbg-unwind = { path = "crates/mpidbg-unwind" }
+mpidbg-daemon = { path = "crates/mpidbg-daemon" }
+mpidbg-coord = { path = "crates/mpidbg-coord" }
+mpidbg-tui = { path = "crates/mpidbg-tui" }
+
+# Keep workspace crates fast to compile in dev/test while optimizing heavy pure-Rust
+# libraries (`gimli`, `addr2line`, `object`, `roaring`, `lz4_flex`) for realistic cluster speed.
+[profile.dev.package."*"]
+opt-level = 2

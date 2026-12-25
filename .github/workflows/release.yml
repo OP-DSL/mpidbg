@@ -1,0 +1,152 @@
+# Build portable Linux release tarballs and Python wheels inside a manylinux_2_28 (glibc 2.28 / AlmaLinux 8)
+# container so binaries run cleanly on Rocky 8, RHEL 8/9, SLES 15, Cray COS, and Ubuntu 20.04+.
+# x86_64 is the supported build. aarch64 is experimental: the tarball name and the wheel summary say so, and
+# a failure there does not hold back a release. The wheels are attached to the GitHub release; nothing is uploaded to PyPI.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version label for manual dry-run tarball (e.g. v0.1.0-rc1)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Portable Linux ${{ matrix.arch }} tarball and wheel (glibc <= 2.28)${{ matrix.experimental && ' [experimental]' || '' }}
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            experimental: false
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            experimental: true
+    container:
+      image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    defaults:
+      run:
+        shell: bash # container jobs default to sh; this also turns on pipefail
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        # the version the lint job (ci.yml) pins, so the released binaries are built with the toolchain CI checked
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.0
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+
+      - name: Build release binaries and preload shims
+        run: |
+          rustc --version
+          gcc --version | head -1
+          cargo build --release --locked --bins
+
+      - name: Verify zero forbidden host dependencies and glibc <= 2.28
+        run: |
+          for b in target/release/mpidbg target/release/mpidbg-daemon; do
+            echo "=== ldd $b ==="
+            ldd "$b" | sed 's/(0x.*//'
+            if ldd "$b" | grep -iE 'ncurses|libssl|libcrypto|zmq|libdw|libelf|libunwind|libbfd|libopcodes|pmix'; then
+              echo "::error::forbidden shared-library dependency in $b"; exit 1
+            fi
+            max_glibc=$(readelf --version-info "$b" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -1 || true)
+            echo "Max GLIBC symbol in $b: ${max_glibc:-none}"
+            if [ -n "${max_glibc}" ]; then
+              ver="${max_glibc#GLIBC_}"
+              if [ "$(printf '%s\n2.28\n' "$ver" | sort -V | tail -1)" != "2.28" ]; then
+                echo "::error::$b requires ${max_glibc} > GLIBC_2.28"; exit 1
+              fi
+            fi
+          done
+
+      - name: Stage release tarball and build wheel from the same files
+        env:
+          ARCH: ${{ matrix.arch }}
+          EXPERIMENTAL: ${{ matrix.experimental }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          NAME="mpidbg-${TAG}-${ARCH}-unknown-linux-gnu"
+          wheel_args=()
+          if [ "${EXPERIMENTAL}" = "true" ]; then
+            NAME="${NAME}-experimental"
+            wheel_args+=(--experimental)
+          fi
+          STAGE="dist/${NAME}"
+          ./scripts/install.sh "${STAGE}" release
+          python3 packaging/generate_third_party_notices.py --out "${STAGE}/THIRD_PARTY_NOTICES"
+          cp LICENSE CHANGELOG.md README.md SECURITY.md "${STAGE}/"
+          mkdir -p "${STAGE}/docs"
+          cp docs/INSTALL.md docs/USER_GUIDE.md docs/AGENT_GUIDE.md docs/ARCHITECTURE.md docs/PBS.md "${STAGE}/docs/"
+          install -D -m 0644 packaging/modulefiles/mpidbg "${STAGE}/share/modulefiles/mpidbg/${TAG#v}"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          python3 packaging/wheel/build_wheel.py "${STAGE}" --plat-tag "manylinux_2_28_${ARCH}" \
+            --tag "${TAG}" --notices "${STAGE}/THIRD_PARTY_NOTICES" -o dist "${wheel_args[@]}"
+          rm -rf "${STAGE}"
+          (cd dist && for f in *; do sha256sum "$f" > "$f.sha256"; done)
+          ls -lh dist/
+          cat dist/*.sha256
+
+      - name: Install the wheel and unpack the tarball to verify layout and notices
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --no-index dist/*.whl
+          /tmp/venv/bin/mpidbg --version
+          /tmp/venv/bin/mpidbg-daemon --help > /dev/null
+          test -f /tmp/venv/lib/mpidbg/libmpidbg_crash_guard.so
+          ls /tmp/venv/lib*/python*/site-packages/mpidbg-*.dist-info/licenses/THIRD_PARTY_NOTICES
+          mkdir -p /tmp/tball
+          tar -xzf dist/*.tar.gz -C /tmp/tball
+          TDIR="$(echo /tmp/tball/mpidbg-*)"
+          "${TDIR}/bin/mpidbg" --version
+          "${TDIR}/bin/mpidbg-daemon" --help > /dev/null
+          test -f "${TDIR}/THIRD_PARTY_NOTICES"
+          test -f "${TDIR}/docs/INSTALL.md"
+          test -f "${TDIR}/CHANGELOG.md"
+          test -n "$(ls -A "${TDIR}/share/modulefiles/mpidbg/")"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mpidbg-linux-${{ matrix.arch }}
+          path: dist/*
+
+  # Publishing runs on the plain runner, not in the manylinux container (which has no `gh`), and is the only job
+  # with write access to the repository.
+  publish:
+    name: Publish GitHub Release
+    needs: build-linux
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: mpidbg-linux-*
+          merge-multiple: true
+          path: dist
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -l dist
+          extra=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            extra+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" dist/* --generate-notes "${extra[@]}"

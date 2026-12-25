@@ -1,0 +1,74 @@
+# A real single-node Slurm (slurmctld + slurmd + munge) on the runner. mpidbg is used the way it is on
+# a cluster: inside an allocation, launching and attaching to jobs through srun.
+name: Slurm
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: slurm-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  slurm:
+    name: Slurm single node (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, experimental: false }
+          # Ubuntu 24.04's slurm-wlm 23.11 runs its daemons as the `slurm` user; setup-slurm.sh sets SlurmUser to
+          # match (the first attempt failed with "Header lengths are longer than data received"). Experiment until green.
+          - { os: ubuntu-24.04, experimental: false }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: slurm-${{ matrix.os }}
+
+      - name: Install Slurm, gdb, Open MPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends slurm-wlm munge gdb gcc gfortran make openmpi-bin libopenmpi-dev
+      - run: sudo sysctl -w kernel.yama.ptrace_scope=0
+      - name: Start a one-node Slurm cluster
+        run: sudo .github/scripts/setup-slurm.sh
+      - name: Diagnose Slurm (setup failed)
+        if: failure()
+        run: |
+          dpkg -l | grep -iE "slurm|munge" | awk '{print $2, $3}'
+          srun --version; slurmd -V; sinfo || true
+          sudo tail -n 40 /var/log/slurm/slurmd.log /var/log/slurm/slurmctld.log || true
+          timeout 30 srun -vvv -N1 -n1 hostname 2>&1 | tail -30 || true
+          timeout 30 srun --mpi=none -N1 -n1 hostname 2>&1 | tail -5 || true
+      - name: Build mpidbg
+        run: cargo build --bins
+
+      - name: Scenario suite inside a Slurm allocation
+        run: srun -N1 -n1 -c"$(nproc)" -t 20 ./tests/run_scenarios.sh -v
+      # Ranks launched by plain `srun` need Slurm/MPI PMI integration, which distribution packages may lack (the
+      # suite can hang waiting for it): bounded by a timeout and non-blocking until that is understood.
+      - name: CLI session script, including its srun-launched suite (one node)
+        continue-on-error: true
+        run: MPIDBG_TEST_NODES=1 timeout 300 ./tests/e2e_cli_session.sh
+      - name: mpidbg launches and debugs an srun job
+        continue-on-error: true
+        run: |
+          mpicc -g -O0 -o /tmp/ring tests/mpi_fixtures/ring_c.c
+          printf 'set wait-timeout 20\nrun srun -N1 -n2 /tmp/ring\nranks\n-kill\nquit\n' > /tmp/srun.dbg
+          timeout 120 ./target/debug/mpidbg --batch -x /tmp/srun.dbg

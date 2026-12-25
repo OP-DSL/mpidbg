@@ -1,0 +1,31 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# C shims & test binaries
+*.o
+*.so
+*.dylib
+*.a
+*.dSYM/
+/tests/mpi_fixtures/bin/
+/tests/tier_b_benchmarks/bin/
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+
+# Runtime / Offline logs & scratch
+*.log
+/scratch/
+core
+core.*
+
+# raw terminal recordings (regenerate with docs/demos/make.sh); the rendered SVGs are committed
+docs/demos/casts/
+
+# Secrets (API keys for agent trials); never commit
+.env

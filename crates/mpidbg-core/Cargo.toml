@@ -1,0 +1,12 @@
+[package]
+name = "mpidbg-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mpidbg-protocol.workspace = true
+roaring.workspace = true
+serde.workspace = true
+thiserror.workspace = true

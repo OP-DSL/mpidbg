@@ -1,0 +1,27 @@
+#%Module1.0
+## Sample modulefile for mpidbg. Plain Tcl, so it works with both Lmod and Environment Modules.
+##
+## In the release tarball this file is <prefix>/share/modulefiles/mpidbg/<version> and needs no change:
+##     module use <prefix>/share/modulefiles && module load mpidbg
+## To keep it in your site's module tree instead, copy it to <modulepath>/mpidbg/<version> and set `prefix`.
+
+set version [file tail $ModulesCurrentModulefile]
+set prefix  [file dirname [file dirname [file dirname [file dirname $ModulesCurrentModulefile]]]]
+# set prefix /opt/software/mpidbg/$version
+
+proc ModulesHelp { } {
+    puts stderr "mpidbg: parallel debugger for MPI programs (terminal UI, command line, batch reports)."
+    puts stderr "  mpidbg run -- mpirun -np 8 ./app"
+    puts stderr "It drives the gdb found on PATH (8.2 or newer), or cuda-gdb / rocgdb for GPU programs."
+}
+
+module-whatis "mpidbg $version: parallel debugger for MPI programs"
+
+conflict mpidbg
+
+# The binaries find each other and lib/mpidbg by themselves; PATH is all they need.
+prepend-path PATH $prefix/bin
+
+# Site choices, all optional:
+# setenv MPIDBG_GDB /opt/gdb/16.3/bin/gdb             ;# a newer gdb than the system one
+# setenv MPIDBG_CACHE_DIR /scratch/$env(USER)/mpidbg  ;# where `run --msgq` caches its compiled tracker

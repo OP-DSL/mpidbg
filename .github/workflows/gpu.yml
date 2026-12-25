@@ -1,0 +1,31 @@
+# GPU scenarios and end-to-end tests. GitHub-hosted runners have no GPU, so this runs only when started
+# by hand and needs a self-hosted runner labelled `gpu` (NVIDIA: nvcc + cuda-gdb; AMD: hipcc + rocgdb).
+name: GPU
+
+on:
+  workflow_dispatch:
+    inputs:
+      vendor:
+        description: "GPU vendor of the runner"
+        type: choice
+        options: [cuda, hip]
+        default: cuda
+
+permissions:
+  contents: read
+
+jobs:
+  gpu:
+    name: ${{ inputs.vendor }} scenarios
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --bins
+      - name: GPU scenarios (fault, kernel hang, divergence, missing collective)
+        run: ./tests/run_scenarios.sh -v gpu_illegal_address gpu_kernel_hang gpu_result_divergence gpu_missing_collective
+      - name: Device-focus end-to-end
+        run: |
+          if [ "${{ inputs.vendor }}" = cuda ]; then ./tests/e2e_cuda_mpi.sh; else ./tests/e2e_hip_mpi.sh; fi

@@ -1,0 +1,13 @@
+[package]
+name = "mpidbg-gdbmi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mpidbg-protocol.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+libc.workspace = true

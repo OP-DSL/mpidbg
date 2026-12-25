@@ -1,0 +1,15 @@
+# Rank 1 spins in user code while the others wait in MPI_Barrier. Expected: `continue` reports the
+# ranks still running (no crash/exit), `interrupt` stops them, the stack tree splits into the spinning
+# rank and the barrier waiters, and `deadlock` says there is NO deadlock (a computing rank can act).
+ranks: 4
+flags: --msgq
+cmd: -continue
+cmd: interrupt
+cmd: bt
+cmd: deadlock
+expect: [0-3] still running after 8s
+expect: spin_forever (hang_busy_loop.c:4) — 1 rank(s) [1]
+expect: MPI_Barrier
+expect: 3 rank(s) [0, 2-3]
+expect: No deadlock
+refuse: DEADLOCK

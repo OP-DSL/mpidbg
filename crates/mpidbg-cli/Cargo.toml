@@ -1,0 +1,29 @@
+[package]
+name = "mpidbg-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "mpidbg"
+path = "src/main.rs"
+
+[dependencies]
+mpidbg-protocol.workspace = true
+mpidbg-core.workspace = true
+mpidbg-coord.workspace = true
+mpidbg-tui.workspace = true
+mpidbg-daemon.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

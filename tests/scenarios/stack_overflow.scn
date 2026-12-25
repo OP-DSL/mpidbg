@@ -1,0 +1,9 @@
+# Rank 0 recurses until the stack guard page: SIGSEGV with a deep, repetitive stack. Expected: the
+# fault is reported on rank 0 inside `recurse`, and `bt` shows the recursion (depth-limited, not hung).
+ranks: 4
+flags: --msgq
+cmd: -continue
+cmd: bt
+expect: [0]: FAULT stopped in recurse (stack_overflow.c:3) — SIGSEGV
+expect-re: \[#2[0-9]\] recurse \(stack_overflow\.c:3\)
+max-seconds: 60

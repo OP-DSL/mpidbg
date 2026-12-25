@@ -1,0 +1,212 @@
+# Scenario suite against real MPI implementations: each tests/scenarios/*.c program (segfault, deadlock,
+# mismatched collective, NaN divergence, ...) is built with the distribution's mpicc and debugged through
+# mpidbg with the output the scenario's .scn file demands.
+name: MPI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"   # nightly
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mpi-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  scenarios:
+    name: ${{ matrix.mpi }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { mpi: Open MPI, os: ubuntu-24.04, pkgs: "openmpi-bin libopenmpi-dev", experimental: false }
+          - { mpi: Open MPI, os: ubuntu-22.04, pkgs: "openmpi-bin libopenmpi-dev", experimental: false }
+          # MPICH (Hydra launcher) differs from Open MPI in stacks, abort behaviour and message-queue support, so some
+          # scenario lines are tagged (`expect@ompi:`). Ubuntu 24.04's MPICH 4.2 is built
+          # for PMIx while its `mpiexec` speaks PMI-1, so plain `mpiexec -n 3` starts three one-rank jobs:
+          # use 22.04 (MPICH 4.0).
+          - { mpi: MPICH, os: ubuntu-22.04, pkgs: "mpich libmpich-dev", experimental: false }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mpi-${{ matrix.mpi }}-${{ matrix.os }}
+
+      - name: Install gdb, compilers and ${{ matrix.mpi }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdb gcc gfortran make ${{ matrix.pkgs }}
+          gdb --version | head -1
+          mpicc --version | head -1
+          (mpirun --version 2>&1 || mpiexec --version 2>&1) | head -3
+      # gdb attaches to MPI ranks that it did not start: Yama must allow it.
+      - name: Allow ptrace attach
+        run: sudo sysctl -w kernel.yama.ptrace_scope=0
+      # Where MPICH picks the UCX netmod, it fails on hosted runners (even a plain `mpiexec` aborts in MPI_Init:
+      # "ibv_create_srq() failed: Operation not supported"). Use TCP and shared memory.
+      - name: MPICH - avoid UCX verbs transports on the runner
+        if: matrix.mpi == 'MPICH'
+        run: echo "UCX_TLS=tcp,self,sm" >> "$GITHUB_ENV"
+
+      - name: Sanity check - the launcher can start a real multi-rank job
+        if: matrix.mpi == 'MPICH'
+        run: |
+          mpicc -o /tmp/mpich_diag .github/scripts/mpich_diag.c
+          out="$( (mpiexec -n 3 /tmp/mpich_diag 2>&1 || mpirun -np 3 /tmp/mpich_diag 2>&1) | sort )"
+          echo "$out"
+          if ! grep -q "rank 2 of 3" <<<"$out"; then
+            echo "::error::this MPI's launcher did not start a 3-rank job (each rank sees its own world): not a debugger problem"
+            exit 1
+          fi
+      - name: Build mpidbg
+        run: cargo build --bins
+      - name: Scenario suite (GPU scenarios are skipped without a GPU)
+        run: ./tests/run_scenarios.sh -v
+
+  tier-a:
+    name: Tier-A diagnostic scorecard (Open MPI, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: tier-a-${{ matrix.os }}
+      - name: Install gdb, compilers and Open MPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdb gcc gfortran make openmpi-bin libopenmpi-dev python3
+      - run: sudo sysctl -w kernel.yama.ptrace_scope=0
+      - name: Build mpidbg
+        run: cargo build --bins
+      # Known mpidbg gaps are marked KNOWN_GAP in the programs (scored XFAIL); false positives, misses, harness
+      # errors, a fixed gap (XPASS) or <90% line localisation fail the job.
+      - name: Curated Tier-A corpus through mpidbg --offline
+        run: ./tests/e2e_tier_a_mbb.sh
+      - name: Scorecard in the job summary
+        if: always()
+        run: |
+          if [ -f target/tier_a/tier_a_scorecard.txt ]; then
+            { echo '### Tier-A scorecard (${{ matrix.os }})'; echo '```'; cat target/tier_a/tier_a_scorecard.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: tier-a-scorecard-${{ matrix.os }}
+          path: target/tier_a/tier_a_scorecard.*
+          if-no-files-found: ignore
+
+  e2e-openmpi:
+    name: End-to-end scripts (Open MPI)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-openmpi
+      - name: Install gdb, compilers and Open MPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdb gcc g++ gfortran make openmpi-bin libopenmpi-dev python3
+      - run: sudo sysctl -w kernel.yama.ptrace_scope=0
+      - name: Non-interactive CLI session, hang/deadlock analysis, stepping, start-at-main
+        run: |
+          status=0
+          for t in e2e_cli_session e2e_msgq_deadlock e2e_start_main e2e_step_diverge e2e_array_viewer e2e_communicators e2e_attach_pbs_sim e2e_diff_run e2e_collective_site e2e_wrong_round e2e_provenance e2e_raise e2e_diff_run_lib e2e_readonly_install e2e_fortran_msgq e2e_mcp e2e_memory_phase8 e2e_cpp_unwind e2e_heap_check_and_ptrinfo e2e_heap_custom_mmap_lang e2e_heap_attach_and_static e2e_heap_robustness e2e_phase8_bugfixes e2e_phase9_hardening e2e_running_stack; do
+            echo "::group::$t"
+            ./tests/$t.sh || { echo "::warning::$t failed"; status=1; }
+            echo "::endgroup::"
+          done
+          exit $status
+      - name: Launch mode under Yama ptrace_scope=1 (PR_SET_PTRACER narrowed to the node daemon)
+        # Every other step runs with ptrace_scope=0, where the narrowed ptracer makes no difference.
+        # Attach mode is left out: under scope 1 it needs scope 0 or CAP_SYS_PTRACE by design.
+        run: |
+          sudo sysctl -w kernel.yama.ptrace_scope=1
+          status=0
+          for t in e2e_start_main e2e_msgq_deadlock e2e_step_diverge; do
+            echo "::group::$t (ptrace_scope=1)"
+            ./tests/$t.sh || { echo "::warning::$t failed under ptrace_scope=1"; status=1; }
+            echo "::endgroup::"
+          done
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+          exit $status
+      - name: Terminal UI on a pseudo-terminal (key bindings, panes, resize)
+        run: |
+          ./tests/e2e_tui_keys.sh
+          ./tests/e2e_tui_session.sh
+
+  e2e-openmpi-ext:
+    name: End-to-end scripts, extended (Open MPI)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-openmpi-ext
+      - name: Install gdb, compilers and Open MPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdb gcc g++ gfortran make openmpi-bin libopenmpi-dev python3
+      - run: sudo sysctl -w kernel.yama.ptrace_scope=0
+      - name: Action points, watchpoints, sparklines/TUI, compare, hybrid OpenMP, orphan cleanup, start-at, Fortran, DWARF, heap/TUI
+        run: |
+          status=0
+          for t in e2e_action_points e2e_watchpoints e2e_sparklines e2e_comparative e2e_hybrid_omp e2e_orphan_cleanup e2e_start_at e2e_fortran_suite e2e_gdb_dwarf_select e2e_memory_debug; do
+            echo "::group::$t"
+            ./tests/$t.sh || { echo "::warning::$t failed"; status=1; }
+            echo "::endgroup::"
+          done
+          exit $status
+
+  e2e-python:
+    name: Python+MPI frame stitching (${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14", "3.14t"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-python-${{ matrix.python }}
+      - name: Install gdb, compilers and Open MPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdb gcc make openmpi-bin libopenmpi-dev curl
+      - run: sudo sysctl -w kernel.yama.ptrace_scope=0
+      - name: Install CPython ${{ matrix.python }} and mpi4py via uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          UV="${HOME}/.local/bin/uv"
+          "${UV}" python install "${{ matrix.python }}"
+          "${UV}" venv --python "${{ matrix.python }}" "${HOME}/pyenv/vtest"
+          MPICC=mpicc "${UV}" pip install --python "${HOME}/pyenv/vtest/bin/python" --no-binary mpi4py mpi4py
+          "${HOME}/pyenv/vtest/bin/python" -c 'import sys, mpi4py; print(sys.version, "gil_enabled=", getattr(sys, "_is_gil_enabled", lambda: True)(), "mpi4py=", mpi4py.__version__)'
+      - name: Run Python+MPI e2e suite (including free-threaded co_tlbc check for 3.14t)
+        run: PYENV="${HOME}/pyenv/vtest" ./tests/e2e_python_mpi.sh

@@ -1,0 +1,13 @@
+# Rank 5 computes NaN silently. Expected: at the checkpoint every rank is stopped; `print` shows
+# the per-rank values (0.0/0.0 is `-nan` on x86, `nan` on ARM); `outliers` identifies rank 5 as the NaN outlier and focuses it.
+ranks: 8
+cmd: break checkpoint
+cmd: continue
+cmd: print g_resid
+cmd: outliers g_resid
+cmd: ranks
+expect: [0-7]: stopped in checkpoint (
+expect-re: ^\[5\]: g_resid = -?nan
+expect: NaN!  [5] (1 rank(s))
+expect: Defined $outliers = [5]
+expect: Focus: $outliers [5]

@@ -1,0 +1,133 @@
+# A real single-node OpenPBS server (built from source, cached) on the runner: submits jobs with qsub, runs mpidbg inside
+# them, and attaches to a running PBS job with `mpidbg attach --pbs-job` (qstat -f, $PBS_JOBID). It covers the
+# real-server path that tests/e2e_attach_pbs_sim.sh can only simulate (single node).
+name: PBS
+
+on:
+  schedule:
+    - cron: "37 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  OPENPBS_TAG: v23.06.06
+
+jobs:
+  openpbs:
+    name: OpenPBS single node (ubuntu-22.04)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pbs
+
+      - name: Install build dependencies, gdb and Open MPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ make libtool autoconf automake git gdb gfortran openmpi-bin libopenmpi-dev \
+            libhwloc-dev libx11-dev libxt-dev libedit-dev libical-dev ncurses-dev perl \
+            libpq-dev python3-dev tcl-dev tk-dev swig \
+            libexpat-dev libssl-dev libxext-dev libxft-dev expat openssh-client sudo
+      - run: sudo sysctl -w kernel.yama.ptrace_scope=0
+      - name: Which PostgreSQL does the runner have? (OpenPBS keeps its datastore in one)
+        run: |
+          ls /usr/lib/postgresql 2>/dev/null || true
+          command -v pg_config && pg_config --version && pg_config --bindir || true
+
+      - name: Cache OpenPBS ${{ env.OPENPBS_TAG }}
+        id: cache-pbs
+        uses: actions/cache@v6
+        with:
+          path: /opt/pbs
+          key: openpbs-${{ env.OPENPBS_TAG }}-ubuntu-22.04-v1
+      - name: Build OpenPBS ${{ env.OPENPBS_TAG }}
+        if: steps.cache-pbs.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "${OPENPBS_TAG}" https://github.com/openpbs/openpbs /tmp/openpbs
+          cd /tmp/openpbs
+          ./autogen.sh > /tmp/autogen.log 2>&1 || { tail -30 /tmp/autogen.log; exit 1; }
+          ./configure --prefix=/opt/pbs --with-python=/usr > /tmp/configure.log 2>&1 || { tail -40 /tmp/configure.log; exit 1; }
+          make -j"$(nproc)" > /tmp/make.log 2>&1 || { tail -40 /tmp/make.log; exit 1; }
+          sudo sh -c 'make install > /tmp/install.log 2>&1' || { tail -30 /tmp/install.log; exit 1; }
+
+      - name: Configure and start OpenPBS
+        run: |
+          sudo /opt/pbs/libexec/pbs_postinstall
+          sudo sed -i "s/^PBS_SERVER=.*/PBS_SERVER=$(hostname)/" /etc/pbs.conf
+          sudo sed -i "s/^PBS_START_MOM=.*/PBS_START_MOM=1/" /etc/pbs.conf
+          # Every run that restored /opt/pbs from the cache failed (pbs_iff: cannot connect to host, then
+          # "another server running"); the one run that built OpenPBS itself passed. The cache is extracted as the
+          # runner user, so the helpers are no longer root-owned, and a setuid pbs_iff that is not root cannot bind a
+          # reserved port. A fresh `sudo make install` is root-owned already. chown first: it clears the setuid bits
+          # that the chmod sets. The ls output shows owner and mode.
+          sudo chown -R root:root /opt/pbs
+          sudo chmod 4755 /opt/pbs/sbin/pbs_iff /opt/pbs/sbin/pbs_rcp
+          ls -ln /opt/pbs/sbin/pbs_iff /opt/pbs/sbin/pbs_rcp
+          sudo /etc/init.d/pbs start
+          . /etc/profile.d/pbs.sh
+          for _ in $(seq 1 30); do pbsnodes -a 2>/dev/null | grep -q "state = free" && break; sleep 2; done
+          sudo -E /opt/pbs/bin/qmgr -c "set server flatuid=true" || true
+          sudo -E /opt/pbs/bin/qmgr -c "set server job_history_enable=true" || true
+          pbsnodes -a | head -12
+          qstat -Q
+      - name: A trivial job runs
+        run: |
+          . /etc/profile.d/pbs.sh
+          cd "$RUNNER_TEMP"
+          id=$(qsub -- /bin/hostname)
+          for _ in $(seq 1 60); do qstat -x -f "$id" 2>/dev/null | grep -q "job_state = F" && break; sleep 2; done
+          qstat -x -f "$id" | grep -E "job_state|Exit_status|exec_host"
+
+      - name: Build mpidbg
+        run: cargo build --bins
+
+      - name: mpidbg runs inside a PBS batch job (qsub)
+        run: |
+          . /etc/profile.d/pbs.sh
+          mpicc -g -O0 -o "$PWD/target/ring_pbs" tests/mpi_fixtures/ring_c.c
+          cat > "$RUNNER_TEMP/inside.sh" <<EOS
+          #!/bin/bash
+          cd $PWD
+          printf 'set wait-timeout 20\nrun mpirun --oversubscribe -np 4 $PWD/target/ring_pbs\nranks\n-kill\nquit\n' > $RUNNER_TEMP/inside.dbg
+          ./target/debug/mpidbg --batch -x $RUNNER_TEMP/inside.dbg
+          EOS
+          chmod +x "$RUNNER_TEMP/inside.sh"
+          id=$(qsub -o "$RUNNER_TEMP/inside.out" -e "$RUNNER_TEMP/inside.err" -- "$RUNNER_TEMP/inside.sh")
+          for _ in $(seq 1 90); do qstat -x -f "$id" 2>/dev/null | grep -q "job_state = F" && break; sleep 2; done
+          cat "$RUNNER_TEMP/inside.out" "$RUNNER_TEMP/inside.err"
+          grep -q "World: 4" "$RUNNER_TEMP/inside.out"
+
+      - name: mpidbg attaches to a running PBS job
+        run: |
+          . /etc/profile.d/pbs.sh
+          cat > "$RUNNER_TEMP/hang.sh" <<EOS
+          #!/bin/bash
+          cd $PWD
+          mpirun --oversubscribe -np 4 ./tests/mpi_fixtures/bin/deadlock_p2p --pair --timeout 120
+          EOS
+          chmod +x "$RUNNER_TEMP/hang.sh"
+          make -C tests/mpi_fixtures cpu > /dev/null
+          id=$(qsub -o "$RUNNER_TEMP/hang.out" -e "$RUNNER_TEMP/hang.err" -- "$RUNNER_TEMP/hang.sh")
+          echo "submitted $id"
+          for _ in $(seq 1 60); do qstat -f "$id" 2>/dev/null | grep -q "job_state = R" && break; sleep 2; done
+          sleep 6
+          printf 'ranks\nstree\ndetach\nquit\n' > "$RUNNER_TEMP/attach.dbg"
+          ./target/debug/mpidbg --batch -x "$RUNNER_TEMP/attach.dbg" attach --pbs-job "$id" | tee "$RUNNER_TEMP/attach.out"
+          grep -q "World: 4" "$RUNNER_TEMP/attach.out"
+          qdel "$id" || true
+
+      - name: Diagnose OpenPBS (on failure)
+        if: failure()
+        run: |
+          . /etc/profile.d/pbs.sh || true
+          ls -ln /opt/pbs/sbin/pbs_iff /opt/pbs/sbin/pbs_server.bin || true
+          pbsnodes -a | head -20 || true
+          qstat -x -f | head -60 || true
+          sudo tail -n 30 /var/spool/pbs/server_logs/* /var/spool/pbs/mom_logs/* 2>/dev/null | tail -80 || true

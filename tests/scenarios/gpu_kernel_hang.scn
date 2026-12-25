@@ -1,0 +1,21 @@
+# Rank 2's kernel never ends; the other ranks wait in MPI_Barrier. Expected: `continue` reports ranks
+# still running (no crash), `interrupt` stops them and rank 2's stop line carries its CUDA focus,
+# `gpu` and the stack name spin_kernel (the kernel still resident on the device) while the rest sit in
+# MPI_Barrier, and `deadlock` says there is NO deadlock (the GPU rank is still computing).
+gpu: cuda
+ranks: 4
+flags: --msgq
+cmd: -continue
+cmd: interrupt
+cmd: @[2] gpu
+cmd: bt
+cmd: deadlock
+expect: still running after 8s
+expect-re@cuda: \[2\]: stopped in .*\[CUDA dev 0 .*block \(0,0,0\) thread \(0,0,0\)
+expect@cuda: [2]: spin_kernel: CUDA dev 0
+expect-re@hip: \[2\]: stopped in .*\[AMDGPU dev .*lane 0
+expect@hip: [2]: spin_kernel: AMDGPU dev
+expect-re: spin_kernel \(.*gpu_kernel_hang.cu:5\) — 1 rank\(s\) \[2\]
+expect: MPI_Barrier
+expect: No deadlock
+refuse: DEADLOCK

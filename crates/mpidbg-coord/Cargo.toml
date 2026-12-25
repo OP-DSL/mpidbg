@@ -1,0 +1,21 @@
+[package]
+name = "mpidbg-coord"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+mpidbg-protocol.workspace = true
+mpidbg-core.workspace = true
+mpidbg-unwind.workspace = true
+object.workspace = true
+libc.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,19 @@
+# Every rank calls MPI_Recv before MPI_Send. Pause the hung job and open the message-queue / deadlock view.
+title: mpidbg: finding an MPI deadlock
+size: 150x40
+mode: tui
+build: recv_ring_deadlock
+cmd: {bin}/mpidbg run --msgq -- mpirun -np 4 ./recv_ring_deadlock
+---
+wait: 4 ranks /
+pause: 2
+keys: c
+pause: 3
+keys: p
+pause: 2
+keys: m
+wait: DEADLOCK
+pause: 3
+freeze:
+key: esc
+keys: q

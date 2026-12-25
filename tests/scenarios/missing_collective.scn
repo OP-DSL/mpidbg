@@ -1,0 +1,9 @@
+# Rank 3 skips MPI_Allreduce and waits in MPI_Barrier instead. Expected: the mismatch is named
+# explicitly, and the job is reported deadlocked (nobody can ever complete either collective).
+ranks: 4
+flags: --msgq
+cmd: -continue
+cmd: interrupt
+cmd: deadlock
+expect: COLLECTIVE MISMATCH: [0-2] in MPI_Allreduce, [3] in MPI_Barrier
+expect: DEADLOCK: 4 ranks can never proceed: [0-3]

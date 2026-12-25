@@ -1,0 +1,18 @@
+# One of four MPI ranks dereferences NULL. The debugger stops the job, names the rank, and focuses it.
+title: mpidbg: a crash in one of four MPI ranks
+size: 150x40
+mode: tui
+build: segv_null
+cmd: {bin}/mpidbg run -- mpirun -np 4 ./segv_null
+---
+wait: 4 ranks /
+pause: 2
+keys: c
+wait: FAULT
+pause: 2
+keys: :
+type: print g_ptr
+wait: g_ptr = 0x0
+pause: 2
+freeze:
+keys: q

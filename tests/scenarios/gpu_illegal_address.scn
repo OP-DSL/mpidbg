@@ -1,0 +1,13 @@
+# Rank 1's kernel writes through a NULL device pointer. Expected: the fault is attributed to rank 1
+# alone with a CUDA focus (device/block/thread) inside scale_kernel; the others are not reported faulting.
+gpu: cuda
+ranks: 2
+cmd: -continue
+cmd: ranks
+cmd: gpu
+expect-re@cuda: \[1\]: FAULT stopped in scale_kernel \(.*gpu_illegal_address.cu:[0-9]+\) \[CUDA dev
+expect@cuda: — CUDA_EXCEPTION_
+expect: Faulting: [1]
+expect-re@hip: \[1\]: FAULT stopped in scale_kernel \(.*gpu_illegal_address.cu:[0-9]+\) \[AMDGPU dev
+expect@hip: — SIGSEGV
+refuse: [0]: FAULT

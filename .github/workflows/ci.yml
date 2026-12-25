@@ -1,0 +1,80 @@
+# Fast checks on every push and pull request: build, unit tests, repository invariants.
+# Tests that need MPI / gdb / Slurm live in mpi.yml and slurm.yml.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Lint and repository checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Lint with a pinned toolchain so a new Rust release cannot turn the build red by itself; bump it on purpose
+      # (rustup run <version> cargo clippy locally first). Build and tests use `stable`.
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+      - name: clippy (warnings are errors; --locked fails if Cargo.lock is out of date)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Cross-check aarch64-unknown-linux-gnu (warnings are errors)
+        run: RUSTFLAGS="-D warnings" cargo check --workspace --target aarch64-unknown-linux-gnu
+
+      - name: Python scripts compile
+        run: python3 -m py_compile tests/*.py docs/demos/*.py packaging/*.py packaging/wheel/*.py
+      - name: Third-party crate licenses allowed
+        run: python3 packaging/generate_third_party_notices.py --check
+      - name: Shell scripts parse
+        run: |
+          status=0
+          for f in tests/*.sh scripts/*.sh .github/scripts/*.sh; do
+            bash -n "$f" || status=1
+          done
+          exit $status
+
+  build-test:
+    name: Build and unit tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}
+      - name: Build everything (binaries, tests, shims)
+        run: cargo build --workspace --all-targets
+      - name: Unit tests (no MPI, gdb or Slurm needed)
+        run: cargo test --workspace --lib --bins
+      # Invariant: the debugger binaries must not link ncurses, ssl, zmq, libdw, libelf,
+      # libunwind, bfd/opcodes or PMIx at build time (those are only ever dlopen()ed on the cluster).
+      - name: No forbidden host-library dependencies
+        run: |
+          for b in target/debug/mpidbg target/debug/mpidbg-daemon; do
+            ldd "$b" | sed 's/(0x.*//'
+          done
+          if ldd target/debug/mpidbg target/debug/mpidbg-daemon | grep -iE 'ncurses|libssl|libcrypto|zmq|libdw|libelf|libunwind|libbfd|libopcodes|pmix'; then
+            echo "::error::forbidden shared-library dependency (see CONTRIBUTING.md, rule 2)"; exit 1
+          fi

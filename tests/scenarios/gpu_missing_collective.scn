@@ -1,0 +1,14 @@
+# Same bug as missing_collective but the ranks also own CUDA contexts. Expected: identical diagnosis.
+gpu: cuda
+ranks: 4
+flags: --msgq
+cmd: -continue
+cmd: interrupt
+cmd: deadlock
+# Cray MPICH (LUMI) aborts rank 0 on the mismatch (exit 255) and the launcher SIGTERMs the rest, so the
+# exact rank sets differ there; the mismatch must still be named.
+expect@cuda: COLLECTIVE MISMATCH: [0-2] in MPI_Allreduce, [3] in MPI_Barrier
+expect@cuda: DEADLOCK: 4 ranks can never proceed: [0-3]
+expect@hip: COLLECTIVE MISMATCH:
+expect@hip: [3] in MPI_Barrier
+expect@hip: DEADLOCK:

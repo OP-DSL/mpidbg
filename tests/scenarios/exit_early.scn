@@ -1,0 +1,15 @@
+# Rank 2 exits with status 3 before the barrier; the launcher then tears the job down with SIGTERM.
+# Expected (debugger attached via a breakpoint): the first `continue` reports rank 2's exit status
+# next to the ranks that reached the breakpoint; after the next `continue` the others are shown
+# stopped by the launcher's SIGTERM rather than silently.
+ranks: 4
+flags: --msgq
+cmd: break exit_early.c:9
+cmd: continue
+cmd: ranks
+cmd: -continue
+expect: [0-1, 3]: stopped in main (tests/scenarios/exit_early.c:9)
+expect: [2]: exited (status 3)
+expect: Exited: [2]
+# Open MPI's launcher SIGTERMs the survivors when a rank exits non-zero; MPICH's Hydra leaves them in the barrier.
+expect@ompi: received SIGTERM

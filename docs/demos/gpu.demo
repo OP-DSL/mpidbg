@@ -1,0 +1,15 @@
+# A CUDA kernel on rank 1 writes through a NULL device pointer. The fault is attributed to that rank
+# and the focus line shows the device, block and thread.
+title: mpidbg: a fault inside a CUDA kernel
+size: 150x40
+mode: tui
+build: gpu_illegal_address
+cmd: {bin}/mpidbg run -- mpirun -np 2 ./gpu_illegal_address
+---
+wait: 2 ranks /
+pause: 2
+keys: c
+wait: CUDA_EXCEPTION
+pause: 2
+freeze:
+keys: q

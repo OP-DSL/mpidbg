@@ -1,0 +1,13 @@
+# Rank 1 launches too few blocks, so its host-side checksum differs. Expected: at `verify` every rank
+# is stopped; after finishing it, `outliers g_checksum` isolates rank 1 and focuses it.
+gpu: cuda
+ranks: 4
+cmd: break verify
+cmd: continue
+cmd: finish
+cmd: print g_checksum
+cmd: outliers g_checksum
+expect: [0-3]: stopped in verify (
+expect: [1]: g_checksum = 192
+expect: [0, 2-3]: g_checksum = 256
+expect: Defined $outliers = [1]
