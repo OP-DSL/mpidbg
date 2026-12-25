@@ -2,7 +2,7 @@
 
 All notable changes to `mpidbg` are documented in this file.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-25
 
 Initial release of `mpidbg`, an open-source scalable parallel debugger for MPI programs on HPC clusters.
 
