@@ -14,15 +14,14 @@ class Mpidbg(CargoPackage):
     terminal UI, a command line or a batch report."""
 
     homepage = "https://github.com/OP-DSL/mpidbg"
+    url = "https://github.com/OP-DSL/mpidbg/archive/refs/tags/v0.1.0.tar.gz"
     git = "https://github.com/OP-DSL/mpidbg.git"
 
     maintainers("reguly")
 
     license("Apache-2.0")
 
-    # No release exists yet. With the first tag, add above this line:
-    #   url = "https://github.com/OP-DSL/mpidbg/archive/refs/tags/v0.1.0.tar.gz"
-    #   version("0.1.0", sha256="...")     (the output of `spack checksum mpidbg`)
+    version("0.1.0", sha256="bef3ff889d88ad5ec15edb9d1f7985136c8788f0be23829ab9868b1ff4deb59a")
     version("main", branch="main")
 
     depends_on("c", type="build")

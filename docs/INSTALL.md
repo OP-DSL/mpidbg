@@ -1,8 +1,5 @@
 # Installing mpidbg
 
-> No release has been published yet: the tarball, `pip` and `uvx` commands below work from the first release (v0.1.0)
-> on. Until then, build from source or use the Spack recipe with a local source tree.
-
 | Way | Good for | Needs |
 |---|---|---|
 | [Release tarball](#release-tarball) | any cluster, no compiler, site-wide module | glibc 2.28+ |
@@ -57,9 +54,13 @@ To keep it in your site's module tree, copy it to `<modulepath>/mpidbg/<version>
 
 ## Python wheel
 
+Wheels are published on each GitHub release (PyPI publication is planned):
+
 ```bash
-pip install mpidbg            # into a virtual environment; or: uv tool install mpidbg
-uvx mpidbg --version          # without installing
+V=0.1.0
+W="https://github.com/OP-DSL/mpidbg/releases/download/v$V/mpidbg-$V-py3-none-manylinux_2_28_x86_64.whl"
+pip install "$W"                # into a virtual environment; or: uv tool install "$W"
+uvx --from "$W" mpidbg --version  # without installing
 ```
 
 The wheel carries the same binaries as the tarball. There is no Python module in it, and Python is not needed to run
@@ -76,7 +77,7 @@ spack install mpidbg
 spack load mpidbg
 ```
 
-`mpidbg@main` is the only version until there is a release. Spack otherwise builds Rust and GDB themselves, which takes
+`spack install mpidbg` installs the latest tagged release (`0.1.0`); use `mpidbg@main` to track `main`. Spack otherwise builds Rust and GDB themselves, which takes
 long; to use the ones that are there, run `spack external find rust gdb` first, or add them to `packages.yaml`:
 
 ```yaml
