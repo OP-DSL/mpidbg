@@ -164,7 +164,7 @@ pub fn format_eval_buckets_with_fmt(
 }
 
 fn parse_gdb_int(raw: &str) -> Option<i128> {
-    let tok = raw.trim().split_whitespace().next()?;
+    let tok = raw.split_whitespace().next()?;
     if let Some(neg) = tok.strip_prefix('-') {
         let mag = if let Some(h) = neg.strip_prefix("0x").or_else(|| neg.strip_prefix("0X")) {
             i128::from_str_radix(h, 16).ok()?

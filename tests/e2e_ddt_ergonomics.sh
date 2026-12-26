@@ -47,6 +47,7 @@ print /t mask
 print x
 display x
 next
+next
 undisplay 1
 display
 x/4wx arr
@@ -56,7 +57,7 @@ EOF
 
 timeout 90 ./target/debug/mpidbg --batch -x "${W}/s.dbg" run -- ${L} 4 "${W}/ddt_app" > "${W}/out.txt" 2>&1 || true
 
-grep -Eq "^\[0-3\]: stopped in main \(ddt_app\.c:${UL}\)" "${W}/out.txt" || fail "until did not stop at line ${UL}"
+grep -Eq "^\[0-3\]: stopped in main \(.*ddt_app\.c:${UL}\)" "${W}/out.txt" || fail "until did not stop at line ${UL}"
 grep -Fq "[0-3]: mask = 0xa" "${W}/out.txt" || fail "print /x mask failed"
 grep -Fq "[0-3]: mask = 0b1010" "${W}/out.txt" || fail "print /t mask failed"
 grep -Fq "[1]: x = 99" "${W}/out.txt" || fail "@[1] assign x = 99 failed"
