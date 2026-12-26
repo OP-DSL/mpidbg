@@ -104,6 +104,9 @@ pub struct RootCause {
     pub location: Option<String>,
     pub details: Vec<String>,
     pub stack_tree: String,
+    /// Structured divergence analysis captured directly alongside `details` (`WI-100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divergence: Option<crate::command_engine::WhyDivergedReport>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -129,6 +132,9 @@ pub struct Logbook {
     /// Path to the exported CSV leak report, if written (`WI-078`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leak_report_csv: Option<String>,
+    /// Batch-scheduler job metadata (PBS or Slurm), when available (`WI-030`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler_job: Option<crate::scheduler::SchedulerJobInfo>,
 }
 
 /// Incrementally built logbook shared with the event collector task.
@@ -163,6 +169,7 @@ impl LogbookRecorder {
                 entries: Vec::new(),
                 leak_report: None,
                 leak_report_csv: None,
+                scheduler_job: crate::scheduler::SchedulerJobInfo::from_env(),
             })),
         }
     }
@@ -295,9 +302,13 @@ impl LogbookRecorder {
     pub fn set_job_info(&self, sess: &SessionController) {
         let ws = sess.with_psets(|ps| ps.world_size());
         let nodes = sess.coordinator().registered_nodes().len();
+        let sched = sess.scheduler_job();
         let mut lb = self.inner.lock().unwrap();
         lb.world_size = ws;
         lb.nodes = nodes;
+        if sched.is_some() {
+            lb.scheduler_job = sched;
+        }
     }
 
     pub fn set_outcome(&self, outcome: &str, detail: impl Into<String>, root: Option<RootCause>) {
@@ -449,6 +460,7 @@ pub fn analyze_hang(tree: &ParallelStackTree, live: &RankSet) -> RootCause {
         location: blocked.first().map(|(d, _)| d.clone()),
         details,
         stack_tree: render_numbered_stack_tree(tree),
+        divergence: None,
     }
 }
 
@@ -464,11 +476,12 @@ pub async fn hang_root_cause(
     let mut ran = Vec::new();
     let mut rc = analyze_hang(tree, live);
     if live.len() >= 2 {
-        if let Ok(div_txt) =
-            crate::command_engine::analyze_why_diverged(sess, live, Some(tree)).await
+        if let Ok(div_rep) =
+            crate::command_engine::analyze_why_diverged_structured(sess, live, Some(tree)).await
         {
-            ran.push(("why-diverged".to_string(), div_txt.clone()));
-            rc.details.extend(div_txt.lines().map(String::from));
+            ran.push(("why-diverged".to_string(), div_rep.text.clone()));
+            rc.details.extend(div_rep.text.lines().map(String::from));
+            rc.divergence = Some(div_rep);
         }
     }
     // Message queues + wait-for graph: name the cycle when there is one.
@@ -865,13 +878,15 @@ async fn fault_root_cause(
         locals_lines.extend(txt.lines().map(String::from));
     }
     let mut div_lines: Vec<String> = Vec::new();
+    let mut divergence = None;
     if all.len() >= 2 {
-        if let Ok(div_txt) =
-            crate::command_engine::analyze_why_diverged(sess, &all, Some(&tree)).await
+        if let Ok(div_rep) =
+            crate::command_engine::analyze_why_diverged_structured(sess, &all, Some(&tree)).await
         {
             rec.log("command", "why-diverged");
-            rec.log("output", div_txt.clone());
-            div_lines.extend(div_txt.lines().map(String::from));
+            rec.log("output", div_rep.text.clone());
+            div_lines.extend(div_rep.text.lines().map(String::from));
+            divergence = Some(div_rep);
         }
     }
     // The calls that feed the faulting statement, with per-rank return values (WI-061). It runs last, because it
@@ -906,6 +921,7 @@ async fn fault_root_cause(
         location,
         details,
         stack_tree: render_numbered_stack_tree(&tree),
+        divergence,
     }
 }
 
@@ -1001,6 +1017,7 @@ pub async fn run_offline(
                     "Ranks did not return from MPI_Init within --max-time; raise --max-time (or MPIDBG_INIT_WAIT) for slow launchers.".into(),
                 ],
                 stack_tree: String::new(),
+                divergence: None,
             };
             rec.set_outcome("startup_timeout", summary, Some(rc));
             if let Some(h) = sampler {
@@ -1104,6 +1121,7 @@ pub async fn run_offline(
                     location: None,
                     details: history.iter().map(|h| label_history(h)).collect(),
                     stack_tree: String::new(),
+                    divergence: None,
                 };
                 rec.set_outcome("fault", summary, Some(rc));
             } else if bad.is_empty() {
@@ -1132,6 +1150,7 @@ pub async fn run_offline(
                         .chain(std::iter::once("The process left through exit()/return with a non-zero status, typically before MPI_Finalize; the launcher then tears the job down.".to_string()))
                         .collect(),
                     stack_tree: String::new(),
+                    divergence: None,
                 };
                 let mut rc = rc;
                 if let Some(cap) = &raise_cap {
@@ -1304,6 +1323,7 @@ pub async fn run_offline(
                         location: Some(rep.location.clone()),
                         details: rep.excerpt.lines().map(String::from).collect(),
                         stack_tree: String::new(),
+                        divergence: None,
                     }),
                 );
             }
@@ -1421,14 +1441,27 @@ table{{border-collapse:collapse;width:100%;font-size:13px}}td,th{{border-bottom:
 .spark{{width:100%;height:60px}}.spark polyline{{fill:none;stroke:var(--line);stroke-width:1.5;vector-effect:non-scaling-stroke}}\
 td.k{{white-space:nowrap;color:var(--muted)}}</style></head><body>"
     );
+    let sched_html = lb
+        .scheduler_job
+        .as_ref()
+        .map(|j| {
+            let nf = j
+                .nodefile
+                .as_deref()
+                .map(|p| format!(" · nodefile <code>{}</code>", esc(p)))
+                .unwrap_or_default();
+            format!(" · {}{nf}", esc(&j.summary()))
+        })
+        .unwrap_or_default();
     let _ = write!(
         h,
-        "<h1>mpidbg logbook <span class=\"badge {badge}\">{}</span></h1><p class=\"muted\">mpidbg {} · {} mode · {} rank(s) on {} node(s) · {:.1}s · started unix {}</p><p><code>{}</code></p>",
+        "<h1>mpidbg logbook <span class=\"badge {badge}\">{}</span></h1><p class=\"muted\">mpidbg {} · {} mode · {} rank(s) on {} node(s){} · {:.1}s · started unix {}</p><p><code>{}</code></p>",
         esc(&lb.outcome),
         esc(&lb.mpidbg_version),
         esc(&lb.mode),
         lb.world_size,
         lb.nodes,
+        sched_html,
         lb.duration_s,
         lb.started_unix,
         esc(&lb.launch.join(" "))
@@ -1596,6 +1629,8 @@ pub struct AgentDigestJson {
     pub leak_report: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leak_report_csv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler_job: Option<crate::scheduler::SchedulerJobInfo>,
 }
 
 fn is_silent_nonzero_exit(lb: &Logbook) -> bool {
@@ -1738,6 +1773,44 @@ pub fn build_agent_digest_json(lb: &Logbook) -> AgentDigestJson {
 
         let mut current_var_scope: Option<String> = None;
         let mut in_globals = false;
+        let has_structured_div = rc.divergence.is_some();
+        if let Some(div) = &rc.divergence {
+            for s in &div.sites {
+                let s = short_paths(s);
+                if !sites.contains(&s) {
+                    sites.push(s);
+                }
+            }
+            for v in &div.divergent_vars {
+                divergent_vars.push(AgentVarEntry {
+                    scope: v.scope.clone(),
+                    name: v.name.clone(),
+                    values: v
+                        .values
+                        .iter()
+                        .map(|b| AgentVarBucket {
+                            ranks: b.ranks.clone(),
+                            value: b.value.clone(),
+                        })
+                        .collect(),
+                });
+            }
+            for v in &div.divergent_globals {
+                divergent_globals.push(AgentVarEntry {
+                    scope: v.scope.clone(),
+                    name: v.name.clone(),
+                    values: v
+                        .values
+                        .iter()
+                        .map(|b| AgentVarBucket {
+                            ranks: b.ranks.clone(),
+                            value: b.value.clone(),
+                        })
+                        .collect(),
+                });
+            }
+            optimized_out_fraction = div.optimized_out_fraction.clone();
+        }
         for raw in &rc.details {
             let trimmed = raw.trim();
             if trimmed.starts_with("DEADLOCK:") || trimmed.starts_with("cycle #") {
@@ -1754,6 +1827,9 @@ pub fn build_agent_digest_json(lb: &Logbook) -> AgentDigestJson {
                 mpi_state.mpi_errors.push(trimmed.to_string());
             } else if trimmed.contains(": blocked in ") {
                 mpi_state.blocked_calls.push(short_paths(trimmed));
+            }
+            if has_structured_div {
+                continue;
             }
 
             if let Some(rest) = trimmed.strip_prefix("Optimized-out locals") {
@@ -1863,6 +1939,7 @@ pub fn build_agent_digest_json(lb: &Logbook) -> AgentDigestJson {
         suggestions: next_step_suggestions(lb),
         leak_report: lb.leak_report.clone(),
         leak_report_csv: lb.leak_report_csv.clone(),
+        scheduler_job: lb.scheduler_job.clone(),
     }
 }
 
@@ -1881,6 +1958,14 @@ pub fn render_agent_digest(lb: &Logbook) -> String {
         "- **Job:** {} rank(s) across {} node(s) | **Duration:** {:.2}s",
         lb.world_size, lb.nodes, lb.duration_s
     );
+    if let Some(j) = &lb.scheduler_job {
+        let nf = j
+            .nodefile
+            .as_deref()
+            .map(|p| format!(" | **Nodefile:** `{p}`"))
+            .unwrap_or_default();
+        let _ = writeln!(md, "- **Scheduler:** {}{nf}", j.summary());
+    }
     let _ = writeln!(md, "- **Launch:** `{}`", lb.launch.join(" "));
 
     if let Some(rc) = &lb.root_cause {
@@ -2024,6 +2109,7 @@ mod tests {
                 "=== Call-Stack Divergence in `main` ===".into(),
             ],
             stack_tree: String::new(),
+            divergence: None,
         };
         let cap = RaiseCapture {
             rank_set: RankSet::from_iter(0..2),
@@ -2235,6 +2321,7 @@ mod tests {
                     "    g_levels: [0-2]=3 [3]=2".into(),
                 ],
                 stack_tree: "[#0] main (solver.c:10) — 4 rank(s) [0-3]\n".into(),
+                divergence: None,
             }),
         );
         let lb = rec.finish();
@@ -2278,6 +2365,7 @@ mod tests {
                     "ranks [0] exited abnormally ([0] status 1) without a fault signal".into(),
                 ],
                 stack_tree: String::new(),
+                divergence: None,
             }),
         );
         let lb2 = rec2.finish();
@@ -2288,5 +2376,99 @@ mod tests {
         let dj2 = build_agent_digest_json(&lb2);
         assert!(dj2.suggestions.iter().any(|s| s.contains("diff-run")));
         assert!(dj2.suggestions.iter().any(|s| s.contains("outliers")));
+    }
+
+    #[test]
+    fn wi030_pbs_scheduler_job_metadata_appears_in_reports_and_digests() {
+        let rec = LogbookRecorder::new(
+            "offline",
+            vec!["mpirun".into(), "-np".into(), "4".into(), "./app".into()],
+        );
+        {
+            let mut lb = rec.inner.lock().unwrap();
+            lb.world_size = 4;
+            lb.nodes = 2;
+            lb.scheduler_job = Some(crate::scheduler::SchedulerJobInfo {
+                scheduler: "PBS".into(),
+                job_id: "4201.pbs-server".into(),
+                queue: Some("prod".into()),
+                nodefile: Some("/var/spool/pbs/aux/4201".into()),
+                job_name: Some("cfd_run".into()),
+            });
+        }
+        let lb = rec.finish();
+        let html = render_html(&lb);
+        assert!(html.contains("PBS job 4201.pbs-server"), "{html}");
+        assert!(html.contains("queue prod"), "{html}");
+        assert!(html.contains("/var/spool/pbs/aux/4201"), "{html}");
+        let md = render_agent_digest(&lb);
+        assert!(
+            md.contains("**Scheduler:** PBS job 4201.pbs-server"),
+            "{md}"
+        );
+        let dj = build_agent_digest_json(&lb);
+        assert_eq!(
+            dj.scheduler_job.as_ref().map(|j| j.job_id.as_str()),
+            Some("4201.pbs-server")
+        );
+        let json_str = serde_json::to_string(&lb).unwrap();
+        assert!(json_str.contains("4201.pbs-server"));
+    }
+
+    #[test]
+    fn wi100_digest_uses_structured_divergence_without_scraping_text() {
+        use crate::command_engine::{WhyDivergedReport, WhyDivergedVarBucket, WhyDivergedVarEntry};
+        let rec = LogbookRecorder::new("offline", vec!["mpirun".into(), "./app".into()]);
+        rec.set_outcome(
+            "suspected_deadlock",
+            "hang",
+            Some(RootCause {
+                kind: "deadlock".into(),
+                summary: "hang".into(),
+                ranks: "[0-3]".into(),
+                signal: None,
+                location: Some("step (s.c:10)".into()),
+                // Intentionally omit markdown variable lines to prove structured fields are used.
+                details: vec!["DEADLOCK: cycle 0 -> 1 -> 0".into()],
+                stack_tree: String::new(),
+                divergence: Some(WhyDivergedReport {
+                    primary_location: Some("step (s.c) — 4 ranks [0-3]".into()),
+                    sites: vec!["[0-2] (3 rank(s)) at line 10: `MPI_Barrier`".into()],
+                    divergence_points: Vec::new(),
+                    divergent_vars: vec![WhyDivergedVarEntry {
+                        scope: "step".into(),
+                        name: "flag".into(),
+                        values: vec![
+                            WhyDivergedVarBucket {
+                                ranks: "[0-2]".into(),
+                                value: "1".into(),
+                            },
+                            WhyDivergedVarBucket {
+                                ranks: "[3]".into(),
+                                value: "0".into(),
+                            },
+                        ],
+                    }],
+                    divergent_globals: vec![WhyDivergedVarEntry {
+                        scope: "global".into(),
+                        name: "g_n".into(),
+                        values: vec![WhyDivergedVarBucket {
+                            ranks: "[0-3]".into(),
+                            value: "8".into(),
+                        }],
+                    }],
+                    optimized_out_fraction: Some("1/5".into()),
+                    text: String::new(),
+                }),
+            }),
+        );
+        let dj = build_agent_digest_json(&rec.finish());
+        assert_eq!(dj.divergent_vars.len(), 1);
+        assert_eq!(dj.divergent_vars[0].name, "flag");
+        assert_eq!(dj.divergent_globals.len(), 1);
+        assert_eq!(dj.divergent_globals[0].name, "g_n");
+        assert_eq!(dj.optimized_out_fraction.as_deref(), Some("1/5"));
+        assert!(dj.sites.iter().any(|s| s.contains("MPI_Barrier")));
+        assert_eq!(dj.mpi_state.deadlock_cycles.len(), 1);
     }
 }

@@ -14,8 +14,9 @@ pub mod tree;
 pub use command_engine::{
     fetch_collapsed_locals, format_eval_buckets, parse_debug_command, resolve_source_context,
     split_command_words, CollapsedVar, CommandEngine, CommandOutcome, DebugCommand, ScopedCommand,
-    SourceContext, StartAt,
+    SourceContext, StartAt, WhyDivergedReport,
 };
+pub use scheduler::SchedulerJobInfo;
 pub use session::{
     find_mpir_breakpoint_symbol, locate_daemon_binary, query_slurm_job_nodes,
     rewrite_launch_command, rewrite_launch_command_with, LaunchOptions, RewrittenLaunch,
