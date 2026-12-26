@@ -23,6 +23,7 @@ pub enum GdbFlavor {
     GnuGdb,
     CudaGdb,
     RocGdb,
+    OneApiGdb,
 }
 
 impl GdbFlavor {
@@ -36,6 +37,8 @@ impl GdbFlavor {
             Self::CudaGdb
         } else if name.contains("rocgdb") {
             Self::RocGdb
+        } else if name.contains("gdb-oneapi") {
+            Self::OneApiGdb
         } else {
             Self::GnuGdb
         }
@@ -953,7 +956,7 @@ impl GdbSession {
                     kernel.as_deref(),
                 )
             }
-            GdbFlavor::GnuGdb => None,
+            GdbFlavor::GnuGdb | GdbFlavor::OneApiGdb => None,
         }
     }
 
@@ -1109,6 +1112,15 @@ impl GdbSession {
                 cmd,
                 detail: "missing 'value' field".into(),
             })
+    }
+
+    /// Assigns `lhs = rhs` in the selected frame via `set variable`, then evaluates `lhs` to
+    /// return the confirmed new value.
+    pub async fn assign_variable(&self, lhs: &str, rhs: &str) -> Result<String, GdbError> {
+        let console_cmd = format!("set variable {lhs} = {rhs}");
+        let mi_cmd = format!("-interpreter-exec console {}", escape_mi_string(&console_cmd));
+        let _ = self.raw_cmd(&mi_cmd).await?;
+        self.evaluate_expression_compat(lhs).await
     }
 
     /// `evaluate_expression`, plus Fortran array-inquiry intrinsics (`lbound`/`ubound`/`size`/

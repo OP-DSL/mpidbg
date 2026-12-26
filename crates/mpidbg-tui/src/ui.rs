@@ -61,6 +61,9 @@ pub fn draw(frame: &mut Frame<'_>, state: &mut TuiAppState) {
     if state.msgq_view.is_some() {
         draw_msgq_overlay(frame, state, area);
     }
+    if state.heap_overlay_view.is_some() {
+        draw_heap_overlay(frame, state, area);
+    }
     if state.compare.is_some() {
         draw_compare_overlay(frame, state, area);
     }
@@ -157,6 +160,53 @@ fn draw_compare_overlay(frame: &mut Frame<'_>, state: &mut TuiAppState, area: Re
         Paragraph::new(lines).block(
             Block::default()
                 .title(title)
+                .borders(Borders::ALL)
+                .border_style(
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+        ),
+        rect,
+    );
+}
+
+/// `H` / `F9`: Memory / Heap usage, allocation sites, and GPU memory overlay.
+fn draw_heap_overlay(frame: &mut Frame<'_>, state: &TuiAppState, area: Rect) {
+    let Some(view) = &state.heap_overlay_view else {
+        return;
+    };
+    let w = area.width.saturating_sub(4).max(20);
+    let h = area.height.saturating_sub(4).max(6);
+    let rect = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    let lines: Vec<Line> = view
+        .lines
+        .iter()
+        .skip(state.heap_overlay_scroll)
+        .take(h.saturating_sub(2) as usize)
+        .map(|l| {
+            let style = if l.contains("LEAK") || l.contains("anomaly") {
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+            } else if l.starts_with("Heap") || l.starts_with("GPU") || l.starts_with("Top ") {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            Line::from(Span::styled(l.clone(), style))
+        })
+        .collect();
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .title(" H/F9 · Memory / Heap & GPU Summary · [Esc] close [r] refresh [↑↓] scroll ")
                 .borders(Borders::ALL)
                 .border_style(
                     Style::default()

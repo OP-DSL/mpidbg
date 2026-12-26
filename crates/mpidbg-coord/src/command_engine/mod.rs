@@ -75,6 +75,9 @@ pub struct CommandEngine {
     /// Session servers (`WI-059`): a `continue` that times out interrupts the job and prints the
     /// `--agent` hang summary instead of leaving the ranks running.
     hang_report_on_timeout: bool,
+    /// Pinned auto-evaluated watch expressions (`display <expr>`).
+    displays: Vec<(u32, String)>,
+    next_display_id: u32,
 }
 
 /// Where `run` stops the ranks before handing control to the user.
@@ -135,6 +138,8 @@ impl CommandEngine {
                     .unwrap_or(300),
             ),
             hang_report_on_timeout: false,
+            displays: Vec::new(),
+            next_display_id: 1,
         }
     }
 
@@ -326,6 +331,11 @@ impl CommandEngine {
         self.last_stack_tree.as_ref()
     }
 
+    /// Pinned auto-evaluated expressions (`display <expr>`).
+    pub fn displays(&self) -> &[(u32, String)] {
+        &self.displays
+    }
+
     /// Formats the current interactive CLI/TUI prompt (e.g. `dbg($all)> `).
     pub fn prompt(&self) -> String {
         if let Some(sess) = &self.session {
@@ -404,7 +414,11 @@ mpidbg Parallel CLI Commands (prefix any command with `[0-3]` or `@$set` for tem
   sanitizers                   De-duplicated ASan/UBSan findings with rank sets
   set show-system-threads on   Include MPI/UCX/PMIx/CUDA helper threads in stack trees
   @[0-3].omp <cmd>             Thread-qualified scope: .main | .omp | .tN (GDB thread) for print, locals, bt
-  print <expr> (p)             Rank-deduplicated expression evaluation (`[0-6]: x = 10`)
+  print [/<fmt>] <expr> (p)    Rank-deduplicated eval (`/x`, `/X`, `/d`, `/u`, `/o`, `/t`, `/c`)
+  assign <var> = <val>         Mutate a variable on scoped ranks (alias: `set-var`)
+  display [<expr>]             Pin an expression to auto-evaluate on every stop (`undisplay <id|all>`)
+  until <loc> (u)              Run to `<file:line|function>` via temporary breakpoint
+  x[/N[f][u]] <addr_expr>      Raw memory viewer (formats: x d u f c t; units: b h w g)
   stats <expr> (compare)       Cross-rank min/max/mean/sd, NaN/Inf ranks & sparkline (in-tree)
   outliers <expr>              Like stats, then define & focus $outliers (NaN/Inf/>3σ ranks)
   locals                       Rank-deduplicated local variables in current frame
@@ -531,7 +545,8 @@ mod tests {
         assert_eq!(
             c2.cmd,
             DebugCommand::Print {
-                expr: "resid + 1".into()
+                expr: "resid + 1".into(),
+                format: None,
             }
         );
 
@@ -1141,5 +1156,109 @@ mod tests {
         assert!(opts.heap);
         assert_eq!(opts.heap_check.as_deref(), Some("fast"));
         assert_eq!(rest, s(&["mpirun", "./app"]));
+    }
+
+    #[test]
+    fn parses_assign_display_until_examine_and_print_formats() {
+        let a = parse_debug_command("@[1] assign arr[i == 0] = x + 1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(a.scope_pset.as_deref(), Some("[1]"));
+        assert_eq!(
+            a.cmd,
+            DebugCommand::Assign {
+                lhs: "arr[i == 0]".into(),
+                rhs: "x + 1".into(),
+            }
+        );
+        assert!(parse_debug_command("assign foo == 1").is_err());
+
+        let d = parse_debug_command("display u[0]").unwrap().unwrap();
+        assert_eq!(
+            d.cmd,
+            DebugCommand::Display {
+                expr: Some("u[0]".into())
+            }
+        );
+        assert_eq!(
+            parse_debug_command("display").unwrap().unwrap().cmd,
+            DebugCommand::Display { expr: None }
+        );
+        assert_eq!(
+            parse_debug_command("undisplay all").unwrap().unwrap().cmd,
+            DebugCommand::Undisplay {
+                target: "all".into()
+            }
+        );
+
+        let u = parse_debug_command("until solver.c:42").unwrap().unwrap();
+        assert_eq!(
+            u.cmd,
+            DebugCommand::Until {
+                location: "solver.c:42".into()
+            }
+        );
+
+        let px = parse_debug_command("p/x mask").unwrap().unwrap();
+        assert_eq!(
+            px.cmd,
+            DebugCommand::Print {
+                expr: "mask".into(),
+                format: Some('x'),
+            }
+        );
+        let pt = parse_debug_command("print /t flags").unwrap().unwrap();
+        assert_eq!(
+            pt.cmd,
+            DebugCommand::Print {
+                expr: "flags".into(),
+                format: Some('t'),
+            }
+        );
+        assert!(parse_debug_command("print /z flags").is_err());
+
+        let ex = parse_debug_command("x/16gx buf").unwrap().unwrap();
+        assert_eq!(
+            ex.cmd,
+            DebugCommand::Examine {
+                count: 16,
+                format: ExamineFormat::Hex,
+                unit: ExamineUnit::Giant,
+                expr: "buf".into(),
+            }
+        );
+        let ex2 = parse_debug_command("examine /4f vals").unwrap().unwrap();
+        assert_eq!(
+            ex2.cmd,
+            DebugCommand::Examine {
+                count: 4,
+                format: ExamineFormat::Float,
+                unit: ExamineUnit::Word,
+                expr: "vals".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn formats_print_specs_and_examined_bytes() {
+        assert_eq!(inspect::format_value_with_spec("255", 'x'), "0xff");
+        assert_eq!(inspect::format_value_with_spec("255", 'X'), "0xFF");
+        assert_eq!(inspect::format_value_with_spec("10", 't'), "0b1010");
+        assert_eq!(inspect::format_value_with_spec("65", 'c'), "65 'A'");
+        assert_eq!(inspect::format_value_with_spec("0xff", 'd'), "255");
+        assert_eq!(
+            inspect::format_value_with_spec("{a = 1}", 'x'),
+            "{a = 1}"
+        );
+
+        let bytes = [1u32, 2, 0xdead_beef, 4]
+            .into_iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>();
+        let hex = inspect::format_examined_bytes(&bytes, 4, ExamineFormat::Hex, ExamineUnit::Word);
+        assert_eq!(hex, "  +0000: 0x00000001  0x00000002  0xdeadbeef  0x00000004");
+        let dec =
+            inspect::format_examined_bytes(&bytes, 2, ExamineFormat::Signed, ExamineUnit::Word);
+        assert_eq!(dec, "  +0000: 1  2");
     }
 }

@@ -2825,6 +2825,85 @@ int cudaFreeHost(void *ptr) {
     return real_fn(ptr);
 }
 
+int cudaMallocAsync(void **devPtr, size_t size, void *stream) {
+    static int (*real_fn)(void **, size_t, void *) = NULL;
+    if (!real_fn) real_fn = (int (*)(void **, size_t, void *))dlsym(RTLD_NEXT, "cudaMallocAsync");
+    if (!real_fn) return 1;
+    int rc = real_fn(devPtr, size, stream);
+    if (rc == 0 && devPtr && *devPtr && !g_in_hook) {
+        g_in_hook = 1;
+        gpu_record_alloc(*devPtr, (uint64_t)size, current_cuda_device(), GPU_KIND_DEVICE, 1ULL,
+                         __builtin_return_address(0));
+        g_in_hook = 0;
+    }
+    return rc;
+}
+
+int cudaFreeAsync(void *devPtr, void *stream) {
+    static int (*real_fn)(void *, void *) = NULL;
+    if (!real_fn) real_fn = (int (*)(void *, void *))dlsym(RTLD_NEXT, "cudaFreeAsync");
+    if (!real_fn) return 1;
+    if (devPtr && !g_in_hook) {
+        g_in_hook = 1;
+        gpu_record_free(devPtr, __builtin_return_address(0));
+        g_in_hook = 0;
+    }
+    return real_fn(devPtr, stream);
+}
+
+/* CUDA Driver API interposers (`CUdeviceptr` is `unsigned long long` on 64-bit Linux). */
+int cuMemAlloc_v2(unsigned long long *dptr, size_t bytesize) {
+    static int (*real_fn)(unsigned long long *, size_t) = NULL;
+    if (!real_fn) real_fn = (int (*)(unsigned long long *, size_t))dlsym(RTLD_NEXT, "cuMemAlloc_v2");
+    if (!real_fn) return 1;
+    int rc = real_fn(dptr, bytesize);
+    if (rc == 0 && dptr && *dptr && !g_in_hook) {
+        g_in_hook = 1;
+        gpu_record_alloc((void *)(uintptr_t)*dptr, (uint64_t)bytesize, current_cuda_device(),
+                         GPU_KIND_DEVICE, 1ULL, __builtin_return_address(0));
+        g_in_hook = 0;
+    }
+    return rc;
+}
+
+int cuMemAlloc(unsigned long long *dptr, size_t bytesize) {
+    static int (*real_fn)(unsigned long long *, size_t) = NULL;
+    if (!real_fn) real_fn = (int (*)(unsigned long long *, size_t))dlsym(RTLD_NEXT, "cuMemAlloc");
+    if (!real_fn) return cuMemAlloc_v2(dptr, bytesize);
+    int rc = real_fn(dptr, bytesize);
+    if (rc == 0 && dptr && *dptr && !g_in_hook) {
+        g_in_hook = 1;
+        gpu_record_alloc((void *)(uintptr_t)*dptr, (uint64_t)bytesize, current_cuda_device(),
+                         GPU_KIND_DEVICE, 1ULL, __builtin_return_address(0));
+        g_in_hook = 0;
+    }
+    return rc;
+}
+
+int cuMemFree_v2(unsigned long long dptr) {
+    static int (*real_fn)(unsigned long long) = NULL;
+    if (!real_fn) real_fn = (int (*)(unsigned long long))dlsym(RTLD_NEXT, "cuMemFree_v2");
+    if (!real_fn) return 1;
+    if (dptr && !g_in_hook) {
+        g_in_hook = 1;
+        gpu_record_free((void *)(uintptr_t)dptr, __builtin_return_address(0));
+        g_in_hook = 0;
+    }
+    return real_fn(dptr);
+}
+
+int cuMemFree(unsigned long long dptr) {
+    static int (*real_fn)(unsigned long long) = NULL;
+    if (!real_fn) real_fn = (int (*)(unsigned long long))dlsym(RTLD_NEXT, "cuMemFree");
+    if (!real_fn) return cuMemFree_v2(dptr);
+    if (dptr && !g_in_hook) {
+        g_in_hook = 1;
+        gpu_record_free((void *)(uintptr_t)dptr, __builtin_return_address(0));
+        g_in_hook = 0;
+    }
+    return real_fn(dptr);
+}
+
 /* HIP Runtime API interposers (ROCm / LUMI / Cray EX, zero compile-time HIP dependency). */
 int hipMalloc(void **ptr, size_t size) {
     static int (*real_fn)(void **, size_t) = NULL;
@@ -2917,6 +2996,32 @@ int hipFreeHost(void *ptr) {
         g_in_hook = 0;
     }
     return real_fn(ptr);
+}
+
+int hipMallocAsync(void **ptr, size_t size, void *stream) {
+    static int (*real_fn)(void **, size_t, void *) = NULL;
+    if (!real_fn) real_fn = (int (*)(void **, size_t, void *))dlsym(RTLD_NEXT, "hipMallocAsync");
+    if (!real_fn) return 1;
+    int rc = real_fn(ptr, size, stream);
+    if (rc == 0 && ptr && *ptr && !g_in_hook) {
+        g_in_hook = 1;
+        gpu_record_alloc(*ptr, (uint64_t)size, current_hip_device(), GPU_KIND_DEVICE, 2ULL,
+                         __builtin_return_address(0));
+        g_in_hook = 0;
+    }
+    return rc;
+}
+
+int hipFreeAsync(void *ptr, void *stream) {
+    static int (*real_fn)(void *, void *) = NULL;
+    if (!real_fn) real_fn = (int (*)(void *, void *))dlsym(RTLD_NEXT, "hipFreeAsync");
+    if (!real_fn) return 1;
+    if (ptr && !g_in_hook) {
+        g_in_hook = 1;
+        gpu_record_free(ptr, __builtin_return_address(0));
+        g_in_hook = 0;
+    }
+    return real_fn(ptr, stream);
 }
 #endif
 

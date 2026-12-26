@@ -1660,6 +1660,64 @@ NBC_WRAP(MPI_Iallreduce,
 NBC_WRAP(MPI_Ireduce,
          (const void *s, void *r, int n, MPI_Datatype t, MPI_Op op, int root, MPI_Comm c, MPI_Request *rq),
          (s, r, n, t, op, root, c, rq))
+#if defined(MPI_VERSION) && MPI_VERSION >= 3
+NBC_WRAP(MPI_Igather,
+         (const void *s, int sn, MPI_Datatype st, void *r, int rn, MPI_Datatype rt, int root, MPI_Comm c, MPI_Request *rq),
+         (s, sn, st, r, rn, rt, root, c, rq))
+NBC_WRAP(MPI_Igatherv,
+         (const void *s, int sn, MPI_Datatype st, void *r, const int *rcnts, const int *displs, MPI_Datatype rt, int root, MPI_Comm c, MPI_Request *rq),
+         (s, sn, st, r, rcnts, displs, rt, root, c, rq))
+NBC_WRAP(MPI_Iscatter,
+         (const void *s, int sn, MPI_Datatype st, void *r, int rn, MPI_Datatype rt, int root, MPI_Comm c, MPI_Request *rq),
+         (s, sn, st, r, rn, rt, root, c, rq))
+NBC_WRAP(MPI_Iscatterv,
+         (const void *s, const int *scnts, const int *displs, MPI_Datatype st, void *r, int rn, MPI_Datatype rt, int root, MPI_Comm c, MPI_Request *rq),
+         (s, scnts, displs, st, r, rn, rt, root, c, rq))
+NBC_WRAP(MPI_Iallgather,
+         (const void *s, int sn, MPI_Datatype st, void *r, int rn, MPI_Datatype rt, MPI_Comm c, MPI_Request *rq),
+         (s, sn, st, r, rn, rt, c, rq))
+NBC_WRAP(MPI_Iallgatherv,
+         (const void *s, int sn, MPI_Datatype st, void *r, const int *rcnts, const int *displs, MPI_Datatype rt, MPI_Comm c, MPI_Request *rq),
+         (s, sn, st, r, rcnts, displs, rt, c, rq))
+NBC_WRAP(MPI_Ialltoall,
+         (const void *s, int sn, MPI_Datatype st, void *r, int rn, MPI_Datatype rt, MPI_Comm c, MPI_Request *rq),
+         (s, sn, st, r, rn, rt, c, rq))
+NBC_WRAP(MPI_Ialltoallv,
+         (const void *s, const int *scnts, const int *sdispls, MPI_Datatype st, void *r, const int *rcnts, const int *rdispls, MPI_Datatype rt, MPI_Comm c, MPI_Request *rq),
+         (s, scnts, sdispls, st, r, rcnts, rdispls, rt, c, rq))
+NBC_WRAP(MPI_Ialltoallw,
+         (const void *s, const int *scnts, const int *sdispls, const MPI_Datatype *st, void *r, const int *rcnts, const int *rdispls, const MPI_Datatype *rt, MPI_Comm c, MPI_Request *rq),
+         (s, scnts, sdispls, st, r, rcnts, rdispls, rt, c, rq))
+NBC_WRAP(MPI_Ireduce_scatter,
+         (const void *s, void *r, const int *rcnts, MPI_Datatype t, MPI_Op op, MPI_Comm c, MPI_Request *rq),
+         (s, r, rcnts, t, op, c, rq))
+NBC_WRAP(MPI_Ireduce_scatter_block,
+         (const void *s, void *r, int rcnt, MPI_Datatype t, MPI_Op op, MPI_Comm c, MPI_Request *rq),
+         (s, r, rcnt, t, op, c, rq))
+NBC_WRAP(MPI_Iscan,
+         (const void *s, void *r, int n, MPI_Datatype t, MPI_Op op, MPI_Comm c, MPI_Request *rq),
+         (s, r, n, t, op, c, rq))
+NBC_WRAP(MPI_Iexscan,
+         (const void *s, void *r, int n, MPI_Datatype t, MPI_Op op, MPI_Comm c, MPI_Request *rq),
+         (s, r, n, t, op, c, rq))
+
+/* Neighborhood collectives (MPI-3.0). */
+COLL_EX(MPI_Neighbor_allgather,
+        (const void *s, int sn, MPI_Datatype st, void *r, int rn, MPI_Datatype rt, MPI_Comm c),
+        (s, sn, st, r, rn, rt, c), c, -1, st, sn)
+COLL_EX(MPI_Neighbor_allgatherv,
+        (const void *s, int sn, MPI_Datatype st, void *r, const int *rcnts, const int *displs, MPI_Datatype rt, MPI_Comm c),
+        (s, sn, st, r, rcnts, displs, rt, c), c, -1, st, sn)
+COLL_EX(MPI_Neighbor_alltoall,
+        (const void *s, int sn, MPI_Datatype st, void *r, int rn, MPI_Datatype rt, MPI_Comm c),
+        (s, sn, st, r, rn, rt, c), c, -1, st, sn)
+COLL_EX(MPI_Neighbor_alltoallv,
+        (const void *s, const int *scnts, const int *sdispls, MPI_Datatype st, void *r, const int *rcnts, const int *rdispls, MPI_Datatype rt, MPI_Comm c),
+        (s, scnts, sdispls, st, r, rcnts, rdispls, rt, c), c, -1, st, -1)
+COLL_EX(MPI_Neighbor_alltoallw,
+        (const void *s, const int *scnts, const MPI_Aint *sdispls, const MPI_Datatype *st, void *r, const int *rcnts, const MPI_Aint *rdispls, const MPI_Datatype *rt, MPI_Comm c),
+        (s, scnts, sdispls, st, r, rcnts, rdispls, rt, c), c, -1, MPI_DATATYPE_NULL, -1)
+#endif
 
 /* ---------------------------------------------------------------- Fortran PMPI bindings (WI-092, WI-099)
  * Interposes `use mpi` / `mpif.h` (`mpi_*_`), `use mpi_f08` (`mpi_*_f08_`), and TS 29113

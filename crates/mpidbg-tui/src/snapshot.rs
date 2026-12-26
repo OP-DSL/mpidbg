@@ -36,8 +36,16 @@ pub struct SessionSnapshot {
     pub heap: Option<HeapView>,
     /// `Some` when message queues + deadlock analysis were fetched (`F8`, `WI-011`).
     pub msgq: Option<MsgQueueView>,
+    /// `Some` when the memory/heap overlay was fetched (`H`/`F9`).
+    pub heap_overlay: Option<HeapOverlayView>,
     /// Device focus of focused ranks stopped in GPU code, grouped (`WI-015`).
     pub gpu: Vec<(RankSet, String)>,
+}
+
+/// Scrollable Memory / Heap overlay (`H` / `F9`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HeapOverlayView {
+    pub lines: Vec<String>,
 }
 
 /// MPI Message Queues & Deadlock Cycle view (`F8`).
@@ -68,6 +76,8 @@ pub struct RefreshPlan {
     pub jump_to_stop: bool,
     /// Fetch message queues and run the deadlock analysis (`F8`).
     pub msgq: bool,
+    /// Fetch `heap`, `heap sites`, and `heap gpu` for the Memory overlay (`H`/`F9`).
+    pub heap_overlay: bool,
 }
 
 impl RefreshPlan {
@@ -76,18 +86,28 @@ impl RefreshPlan {
         locals: false,
         jump_to_stop: false,
         msgq: false,
+        heap_overlay: false,
     };
     pub const FULL: Self = Self {
         stack_tree: true,
         locals: true,
         jump_to_stop: true,
         msgq: false,
+        heap_overlay: false,
     };
     pub const MSGQ: Self = Self {
         stack_tree: false,
         locals: false,
         jump_to_stop: false,
         msgq: true,
+        heap_overlay: false,
+    };
+    pub const HEAP_OVERLAY: Self = Self {
+        stack_tree: false,
+        locals: false,
+        jump_to_stop: false,
+        msgq: false,
+        heap_overlay: true,
     };
 
     pub fn merge(self, other: Self) -> Self {
@@ -96,6 +116,7 @@ impl RefreshPlan {
             locals: self.locals || other.locals,
             jump_to_stop: self.jump_to_stop || other.jump_to_stop,
             msgq: self.msgq || other.msgq,
+            heap_overlay: self.heap_overlay || other.heap_overlay,
         }
     }
 }
@@ -147,11 +168,41 @@ pub async fn capture_snapshot(engine: &CommandEngine, plan: RefreshPlan) -> Sess
 
     let locals = if plan.locals {
         let target = focused.intersection(&live_stopped);
-        Some(if target.is_empty() {
+        let mut vars = if target.is_empty() {
             Vec::new()
         } else {
             fetch_collapsed_locals(&sess, &target).await
-        })
+        };
+        if !target.is_empty() {
+            for (id, expr) in engine.displays() {
+                let raw = sess.evaluate_expr(&target, expr).await;
+                let mut grouped: std::collections::HashMap<String, RankSet> =
+                    std::collections::HashMap::new();
+                for (rs, payload) in raw {
+                    let val = match payload {
+                        mpidbg_protocol::AggregatedPayload::EvalResult { value, .. } => value,
+                        mpidbg_protocol::AggregatedPayload::Error { message } => {
+                            format!("<error: {message}>")
+                        }
+                        _ => continue,
+                    };
+                    grouped
+                        .entry(val)
+                        .and_modify(|acc| acc.union_assign(&rs))
+                        .or_insert(rs);
+                }
+                let mut buckets: Vec<(RankSet, String)> =
+                    grouped.into_iter().map(|(v, rs)| (rs, v)).collect();
+                buckets.sort_by_key(|(rs, _)| rs.iter().next().unwrap_or(u32::MAX));
+                vars.push(CollapsedVar {
+                    name: expr.clone(),
+                    var_type: Some(format!("display #{id}")),
+                    is_arg: false,
+                    buckets,
+                });
+            }
+        }
+        Some(vars)
     } else {
         None
     };
@@ -247,9 +298,43 @@ pub async fn capture_snapshot(engine: &CommandEngine, plan: RefreshPlan) -> Sess
         }
     }
 
+    let heap_overlay = if plan.heap_overlay {
+        let mut lines = Vec::new();
+        let live = sess.with_psets(|ps| ps.all().clone()).difference(&exited);
+        let samples = sess.heap_samples(&live).await;
+        if let Some(h) = mpidbg_coord::memory::analyze_heap(samples, world_size) {
+            lines.extend(
+                mpidbg_coord::memory::format_heap_report(&h)
+                    .lines()
+                    .map(str::to_string),
+            );
+            lines.push(String::new());
+            lines.extend(
+                mpidbg_coord::memory::format_heap_sites_report(&h)
+                    .lines()
+                    .map(str::to_string),
+            );
+            if let Some(gpu_rep) = mpidbg_coord::memory::format_gpu_memory_report(&h) {
+                if !gpu_rep.is_empty() {
+                    lines.push(String::new());
+                    lines.extend(gpu_rep.lines().map(str::to_string));
+                }
+            }
+        } else {
+            lines.push(
+                "No heap tracker data available (launch with `run --heap` or run `:heap enable`)."
+                    .into(),
+            );
+        }
+        Some(HeapOverlayView { lines })
+    } else {
+        None
+    };
+
     SessionSnapshot {
         heap,
         msgq,
+        heap_overlay,
         gpu,
         world_size,
         num_nodes: sess.coordinator().registered_nodes().len(),

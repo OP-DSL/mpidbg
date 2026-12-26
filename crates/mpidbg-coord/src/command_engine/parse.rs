@@ -1,5 +1,36 @@
 use super::*;
 
+/// Display format for `x` / `examine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExamineFormat {
+    Hex,
+    Signed,
+    Unsigned,
+    Float,
+    Char,
+    Binary,
+}
+
+/// Element size (in bytes) for `x` / `examine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExamineUnit {
+    Byte,
+    Half,
+    Word,
+    Giant,
+}
+
+impl ExamineUnit {
+    pub fn byte_size(self) -> usize {
+        match self {
+            Self::Byte => 1,
+            Self::Half => 2,
+            Self::Word => 4,
+            Self::Giant => 8,
+        }
+    }
+}
+
 /// Parsed parallel debugger command AST.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DebugCommand {
@@ -137,6 +168,31 @@ pub enum DebugCommand {
         max_depth: u32,
     },
     Print {
+        expr: String,
+        format: Option<char>,
+    },
+    /// Mutate an inferior variable across the scoped ranks (`assign <lhs> = <rhs>`).
+    Assign {
+        lhs: String,
+        rhs: String,
+    },
+    /// Pin an expression to be re-evaluated at every stop (`display [<expr>]`).
+    Display {
+        expr: Option<String>,
+    },
+    /// Remove a pinned display expression (`undisplay <id|all>`).
+    Undisplay {
+        target: String,
+    },
+    /// Set a temporary breakpoint at `location`, continue, and stop when reached (`until <loc>`).
+    Until {
+        location: String,
+    },
+    /// Raw memory inspection (`x[/N[f][u]] <addr_expr>`, `examine`).
+    Examine {
+        count: u32,
+        format: ExamineFormat,
+        unit: ExamineUnit,
         expr: String,
     },
     /// Cross-rank statistics + sparkline (`stats x`, `compare x`).
@@ -652,10 +708,77 @@ pub fn parse_debug_command(raw_line: &str) -> Result<Option<ScopedCommand>> {
             DebugCommand::StackTree { max_depth: depth }
         }
         "print" | "p" | "eval" => {
+            let (format, expr) = parse_print_args(rest_raw)?;
+            DebugCommand::Print { expr, format }
+        }
+        v if v.starts_with("print/") || v.starts_with("p/") => {
+            let spec = v.split_once('/').map(|(_, s)| s).unwrap_or("");
+            let format = parse_print_format_char(spec)?;
             if rest_raw.is_empty() {
-                bail!("Usage: print <expression>");
+                bail!("Usage: print /<x|X|d|u|o|t|c> <expression>");
             }
             DebugCommand::Print {
+                expr: rest_raw.to_string(),
+                format: Some(format),
+            }
+        }
+        "assign" | "set-var" | "setvar" => {
+            let (lhs, rhs) = parse_assign_args(rest_raw)?;
+            DebugCommand::Assign { lhs, rhs }
+        }
+        "display" | "disp" => DebugCommand::Display {
+            expr: if rest_raw.is_empty() {
+                None
+            } else {
+                Some(rest_raw.to_string())
+            },
+        },
+        "undisplay" | "undisp" => {
+            if rest_raw.is_empty() {
+                bail!("Usage: undisplay <id|all>");
+            }
+            DebugCommand::Undisplay {
+                target: rest_raw.to_string(),
+            }
+        }
+        "until" | "u" => {
+            if rest_raw.is_empty() {
+                bail!("Usage: until <file:line|function>");
+            }
+            DebugCommand::Until {
+                location: rest_raw.to_string(),
+            }
+        }
+        "x" | "examine" => {
+            let (spec, expr) = if let Some(after_slash) = rest_raw.strip_prefix('/') {
+                match after_slash.split_once(char::is_whitespace) {
+                    Some((s, e)) => (s.trim(), e.trim()),
+                    None => (after_slash.trim(), ""),
+                }
+            } else {
+                ("", rest_raw)
+            };
+            if expr.is_empty() {
+                bail!("Usage: x[/N[f][u]] <addr_expr>");
+            }
+            let (count, format, unit) = parse_examine_spec(spec)?;
+            DebugCommand::Examine {
+                count,
+                format,
+                unit,
+                expr: expr.to_string(),
+            }
+        }
+        v if v.starts_with("x/") || v.starts_with("examine/") => {
+            let spec = v.split_once('/').map(|(_, s)| s).unwrap_or("");
+            if rest_raw.is_empty() {
+                bail!("Usage: x[/N[f][u]] <addr_expr>");
+            }
+            let (count, format, unit) = parse_examine_spec(spec)?;
+            DebugCommand::Examine {
+                count,
+                format,
+                unit,
                 expr: rest_raw.to_string(),
             }
         }
@@ -705,16 +828,117 @@ pub fn parse_debug_command(raw_line: &str) -> Result<Option<ScopedCommand>> {
     if thread.is_some()
         && !matches!(
             cmd,
-            DebugCommand::Print { .. } | DebugCommand::Locals | DebugCommand::StackTree { .. }
+            DebugCommand::Print { .. }
+                | DebugCommand::Assign { .. }
+                | DebugCommand::Locals
+                | DebugCommand::StackTree { .. }
         )
     {
-        bail!("thread qualifier (`.omp`, `.main`, `.tN`) applies to print, locals and bt only");
+        bail!(
+            "thread qualifier (`.omp`, `.main`, `.tN`) applies to print, assign, locals and bt only"
+        );
     }
     Ok(Some(ScopedCommand {
         scope_pset,
         thread,
         cmd,
     }))
+}
+
+fn parse_print_format_char(spec: &str) -> Result<char> {
+    let mut chars = spec.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c @ ('x' | 'X' | 'd' | 'u' | 'o' | 't' | 'c')), None) => Ok(c),
+        _ => bail!("invalid print format `/{spec}` (expected /x, /X, /d, /u, /o, /t, or /c)"),
+    }
+}
+
+fn parse_print_args(rest: &str) -> Result<(Option<char>, String)> {
+    if rest.is_empty() {
+        bail!("Usage: print [/<x|X|d|u|o|t|c>] <expression>");
+    }
+    if let Some(after_slash) = rest.strip_prefix('/') {
+        let Some((spec, expr)) = after_slash.split_once(char::is_whitespace) else {
+            bail!("Usage: print /<x|X|d|u|o|t|c> <expression>");
+        };
+        let fmt = parse_print_format_char(spec)?;
+        let expr = expr.trim();
+        if expr.is_empty() {
+            bail!("Usage: print /<x|X|d|u|o|t|c> <expression>");
+        }
+        return Ok((Some(fmt), expr.to_string()));
+    }
+    Ok((None, rest.to_string()))
+}
+
+/// Splits `<lhs> = <rhs>` on the first standalone `=` outside quotes and brackets, ignoring
+/// comparison operators (`==`, `!=`, `<=`, `>=`).
+fn parse_assign_args(rest: &str) -> Result<(String, String)> {
+    let bytes = rest.as_bytes();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'(' if !in_single && !in_double => paren += 1,
+            b')' if !in_single && !in_double => paren -= 1,
+            b'[' if !in_single && !in_double => bracket += 1,
+            b']' if !in_single && !in_double => bracket -= 1,
+            b'=' if !in_single && !in_double && paren == 0 && bracket == 0 => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+                if prev == b'=' || prev == b'!' || prev == b'<' || prev == b'>' || next == b'=' {
+                    continue;
+                }
+                let lhs = rest[..i].trim();
+                let rhs = rest[i + 1..].trim();
+                if lhs.is_empty() || rhs.is_empty() {
+                    bail!("Usage: assign <variable> = <value>");
+                }
+                return Ok((lhs.to_string(), rhs.to_string()));
+            }
+            _ => {}
+        }
+    }
+    bail!("Usage: assign <variable> = <value>")
+}
+
+/// Parses GDB-style examine modifiers: `[count][format][unit]` (e.g. `16gx`, `8f`, `4wx`, `32cb`).
+pub fn parse_examine_spec(spec: &str) -> Result<(u32, ExamineFormat, ExamineUnit)> {
+    let s = spec.trim();
+    let num_end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let count: u32 = if num_end > 0 {
+        let n: u32 = s[..num_end]
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid examine count in `/{s}`"))?;
+        n.clamp(1, 256)
+    } else {
+        4
+    };
+    let mut format = ExamineFormat::Hex;
+    let mut unit = ExamineUnit::Word;
+    for ch in s[num_end..].chars() {
+        match ch {
+            'x' | 'X' => format = ExamineFormat::Hex,
+            'd' => format = ExamineFormat::Signed,
+            'u' => format = ExamineFormat::Unsigned,
+            'f' => format = ExamineFormat::Float,
+            'c' => format = ExamineFormat::Char,
+            't' => format = ExamineFormat::Binary,
+            'b' => unit = ExamineUnit::Byte,
+            'h' => unit = ExamineUnit::Half,
+            'w' => unit = ExamineUnit::Word,
+            'g' => unit = ExamineUnit::Giant,
+            other => bail!(
+                "invalid examine modifier `{other}` in `/{s}` (formats: x d u f c t; units: b h w g)"
+            ),
+        }
+    }
+    let max_count = (4096 / unit.byte_size()) as u32;
+    Ok((count.min(max_count.max(1)), format, unit))
 }
 
 /// Strips leading `--heap` / `--sanitizers` (and an optional `--`) from a `run` argv.

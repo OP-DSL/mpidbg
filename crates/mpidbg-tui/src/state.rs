@@ -63,6 +63,8 @@ pub enum UiAction {
     },
     /// `F8`: fetch message queues + deadlock analysis and open the overlay.
     ShowMessageQueues,
+    /// `H` / `F9`: fetch heap usage, sites, and GPU memory summary and open the overlay.
+    ShowHeapView,
     Quit,
 }
 
@@ -149,6 +151,9 @@ pub struct TuiAppState {
     pub heap_view: Option<crate::snapshot::HeapView>,
     /// Open `F8` MPI Message Queues & Deadlock Cycle overlay and its scroll offset.
     pub msgq_view: Option<crate::snapshot::MsgQueueView>,
+    /// Open `H`/`F9` Memory / Heap overlay and its scroll offset.
+    pub heap_overlay_view: Option<crate::snapshot::HeapOverlayView>,
+    pub heap_overlay_scroll: usize,
     /// Open Cross-Process Comparison modal (`v` in the Locals pane).
     pub compare: Option<crate::compare::CompareView>,
     /// Device focus `(Rank, Device, SM, Warp, Lane)` of focused GPU-stopped ranks (`WI-015`).
@@ -218,6 +223,8 @@ impl TuiAppState {
             local_stats: HashMap::new(),
             heap_view: None,
             msgq_view: None,
+            heap_overlay_view: None,
+            heap_overlay_scroll: 0,
             compare: None,
             gpu_focus: Vec::new(),
             msgq_scroll: 0,
@@ -310,6 +317,10 @@ impl TuiAppState {
         if let Some(v) = snap.msgq {
             self.msgq_view = Some(v);
             self.msgq_scroll = 0;
+        }
+        if let Some(v) = snap.heap_overlay {
+            self.heap_overlay_view = Some(v);
+            self.heap_overlay_scroll = 0;
         }
 
         // Stopped-rank badges (`►N`) and faulting lines, keyed by normalized file basename.
@@ -718,10 +729,48 @@ impl TuiAppState {
             return UiAction::None;
         }
 
+        // `H` / `F9` Memory / Heap overlay owns the keyboard while open.
+        if self.heap_overlay_view.is_some() {
+            let len = self
+                .heap_overlay_view
+                .as_ref()
+                .map(|v| v.lines.len())
+                .unwrap_or(0);
+            match key.code {
+                KeyCode::Esc | KeyCode::F(9) | KeyCode::Char('q') | KeyCode::Char('H') => {
+                    self.heap_overlay_view = None
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.heap_overlay_scroll = self.heap_overlay_scroll.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.heap_overlay_scroll =
+                        (self.heap_overlay_scroll + 1).min(len.saturating_sub(1))
+                }
+                KeyCode::PageUp => {
+                    self.heap_overlay_scroll = self.heap_overlay_scroll.saturating_sub(10)
+                }
+                KeyCode::PageDown => {
+                    self.heap_overlay_scroll =
+                        (self.heap_overlay_scroll + 10).min(len.saturating_sub(1))
+                }
+                KeyCode::Char('r') => return UiAction::ShowHeapView,
+                _ => {}
+            }
+            return UiAction::None;
+        }
+
         // Normal-mode global shortcuts come from the (configurable) key map.
         if let Some(action) = self.keymap.lookup(&key) {
             // Locals-pane actions only apply there; elsewhere the key falls through.
-            let locals_only = matches!(action, Action::Outliers | Action::Compare | Action::Stats);
+            let locals_only = matches!(
+                action,
+                Action::Outliers
+                    | Action::Compare
+                    | Action::Stats
+                    | Action::PtrInfo
+                    | Action::Watch
+            );
             if !locals_only || self.active_pane == ActivePane::Locals {
                 return self.run_action(action);
             }
@@ -832,6 +881,14 @@ impl TuiAppState {
     pub fn run_action(&mut self, action: Action) -> UiAction {
         match action {
             Action::MsgQueues => UiAction::ShowMessageQueues,
+            Action::HeapView => UiAction::ShowHeapView,
+            Action::RunToCursor => {
+                if let Some(fk) = &self.current_file_key {
+                    UiAction::ExecuteCommand(format!("until {fk}:{}", self.cursor_line))
+                } else {
+                    UiAction::None
+                }
+            }
             Action::Quit => UiAction::Quit,
             Action::Command => {
                 self.input_mode = InputMode::CommandInput;
@@ -851,7 +908,7 @@ impl TuiAppState {
             Action::Next => UiAction::ExecuteCommand("next".into()),
             Action::Step => UiAction::ExecuteCommand("step".into()),
             Action::Finish => UiAction::ExecuteCommand("finish".into()),
-            Action::Outliers | Action::Compare | Action::Stats => {
+            Action::Outliers | Action::Compare | Action::Stats | Action::PtrInfo | Action::Watch => {
                 // Locals-pane commands act on the selected variable.
                 let Some(cv) = self.focused_locals().get(self.selected_local_idx).cloned() else {
                     return UiAction::None;
@@ -859,6 +916,8 @@ impl TuiAppState {
                 match action {
                     Action::Outliers => UiAction::ExecuteCommand(format!("outliers {}", cv.name)),
                     Action::Stats => UiAction::ExecuteCommand(format!("stats {}", cv.name)),
+                    Action::PtrInfo => UiAction::ExecuteCommand(format!("ptrinfo {}", cv.name)),
+                    Action::Watch => UiAction::ExecuteCommand(format!("watch {}", cv.name)),
                     _ => {
                         self.compare = Some(crate::compare::CompareView::build(
                             &cv.name,
@@ -879,7 +938,13 @@ impl TuiAppState {
         }
         match Action::from_name(name) {
             // Locals-pane buttons make sense only when that pane has the focus.
-            Some(a @ (Action::Outliers | Action::Compare | Action::Stats)) => {
+            Some(
+                a @ (Action::Outliers
+                | Action::Compare
+                | Action::Stats
+                | Action::PtrInfo
+                | Action::Watch),
+            ) => {
                 self.active_pane = ActivePane::Locals;
                 self.run_action(a)
             }

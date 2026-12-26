@@ -144,10 +144,11 @@ pub(super) async fn on_threads(
                         (lwp, name, frames)
                     })
                     .collect();
-                out.push((
-                    single,
-                    thread_stacks_payload(pid, per_thread, ThreadScope::All),
-                ));
+                let (payload, notice) = thread_stacks_payload(pid, per_thread, ThreadScope::All);
+                if let Some(message) = notice {
+                    mgr.emit_upward(single.clone(), AggregatedPayload::Notice { message });
+                }
+                out.push((single, payload));
             }
             DownstreamCmd::EvaluateExpr { .. } | DownstreamCmd::ListLocals => {
                 let saved = g.current_thread_id().await;
@@ -161,7 +162,15 @@ pub(super) async fn on_threads(
                     }
                     match &inner {
                         DownstreamCmd::EvaluateExpr { expr } => {
-                            match g.evaluate_expression_compat(expr).await {
+                            let res = if let Some((lhs, rhs)) = expr
+                                .strip_prefix("__mpidbg_assign__ ")
+                                .and_then(|rest| rest.split_once('\x1f'))
+                            {
+                                g.assign_variable(lhs, rhs).await
+                            } else {
+                                g.evaluate_expression_compat(expr).await
+                            };
+                            match res {
                                 Ok(v) => evals.push((id.clone(), v)),
                                 Err(e) => eval_err = Some(e.to_string()),
                             }
@@ -302,11 +311,16 @@ pub(super) fn thread_stacks_payload(
     pid: u32,
     per_thread: Vec<(u32, String, Vec<StackFrameWire>)>,
     scope: ThreadScope,
-) -> AggregatedPayload {
+) -> (AggregatedPayload, Option<String>) {
     let mut threads = Vec::new();
+    let mut notice = None;
     for (tid, comm, mut raw) in per_thread {
         // CPython (`WI-021`): splice `.py` frames in place of the interpreter's eval frames.
-        crate::pyframes::stitch(pid, tid, &mut raw);
+        if let Some(msg) = crate::pyframes::stitch(pid, tid, &mut raw) {
+            if notice.is_none() {
+                notice = Some(msg);
+            }
+        }
         let (_, frames) = strip_crash_guard_frames(raw);
         if frames.is_empty() {
             continue;
@@ -323,7 +337,7 @@ pub(super) fn thread_stacks_payload(
             .next()
             .map(|t| t.frames)
             .unwrap_or_default();
-        return AggregatedPayload::StackTrace { frames };
+        return (AggregatedPayload::StackTrace { frames }, notice);
     }
     // Deterministic order (main first) so identical ranks collapse in-tree.
     threads.sort_by(|a, b| {
@@ -331,5 +345,5 @@ pub(super) fn thread_stacks_payload(
             .cmp(&b.kind)
             .then_with(|| a.frames.len().cmp(&b.frames.len()))
     });
-    AggregatedPayload::ThreadStacks { threads }
+    (AggregatedPayload::ThreadStacks { threads }, notice)
 }
