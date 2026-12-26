@@ -152,8 +152,8 @@ pub enum DebugCommand {
     SelectFrame {
         selector: mpidbg_protocol::FrameSelector,
     },
-    /// Automated rank call-stack and variable divergence analysis (`why-diverged`) (`WI-032`).
-    WhyDiverged,
+    /// Automated rank call-stack and variable divergence analysis (`why-diverged [--json]`) (`WI-032`, `WI-100`).
+    WhyDiverged { json: bool },
     /// The calls whose results feed the statement the focused ranks are stopped at, with per-rank values (`WI-061`).
     Provenance,
     /// Arm breakpoints on the functions that raise errors (`raise`, `raise <func> [if <cond>]`, `raise off`) (`WI-073`).
@@ -586,7 +586,15 @@ pub fn parse_debug_command(raw_line: &str) -> Result<Option<ScopedCommand>> {
                 selector: mpidbg_protocol::FrameSelector::Relative(-delta),
             }
         }
-        "why-diverged" | "why_diverged" | "diverged" | "why" => DebugCommand::WhyDiverged,
+        "why-diverged" | "why_diverged" | "diverged" | "why" => {
+            let trimmed = rest_raw.trim();
+            let json = match trimmed {
+                "" => false,
+                "--json" => true,
+                other => bail!("Usage: why-diverged [--json] (got `{other}`)"),
+            };
+            DebugCommand::WhyDiverged { json }
+        }
         "provenance" | "prov" | "feeds" => DebugCommand::Provenance,
         "raise" | "raise-break" => DebugCommand::Raise {
             arg: rest_raw.to_string(),

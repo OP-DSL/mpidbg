@@ -1,22 +1,26 @@
-//! Model Context Protocol (MCP) stdio server (`mpidbg mcp`, `WI-091`).
+//! Model Context Protocol (MCP) stdio server (`mpidbg mcp`, `WI-091`, `WI-100`).
 //!
 //! Exposes `mpidbg --agent --json` and persistent `mpidbg session` workflows as typed JSON-RPC 2.0
-//! tools over newline-delimited stdio, returning structured JSON (`outcome`, `primary_location`,
-//! `divergent_vars`, `divergent_globals`, `deadlock_summary`, `suggested_next_step`) designed to
-//! steer coding agents toward the highest-signal divergence first.
+//! tools over newline-delimited stdio, supporting concurrent tool calls, `notifications/cancelled`
+//! cancellation (killing the child process group), `outputSchema` declarations, and structured
+//! divergence data (`why-diverged --json`) without scraping Markdown.
 
 use anyhow::{Context, Result};
 use mpidbg_coord::offline::AgentDigestJson;
+use mpidbg_coord::WhyDivergedReport;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// Longest stretch of raw debugger or child output a tool result passes back verbatim. The point of the tools is a
 /// small structured answer for a model's context window; the raw text is only a fallback.
@@ -28,6 +32,8 @@ const MAX_SESSION_ID: usize = 40;
 /// Sessions this server started and has not stopped: they are stopped when the client goes away, so a closed agent
 /// window does not leave MPI ranks or an `srun` allocation behind for the session server's idle timeout.
 static STARTED_SESSIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+type InFlightMap = Arc<AsyncMutex<HashMap<String, watch::Sender<bool>>>>;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -56,8 +62,43 @@ struct JsonRpcError {
     message: String,
 }
 
-/// Returns the static MCP `tools/list` catalog with strict JSON schemas.
+enum SubcommandOutcome {
+    Completed {
+        ok: bool,
+        stdout: String,
+        stderr: String,
+    },
+    Cancelled,
+}
+
+fn var_entry_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "scope": { "type": "string" },
+            "name": { "type": "string" },
+            "values": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "ranks": { "type": "string" },
+                        "value": { "type": "string" }
+                    },
+                    "required": ["ranks", "value"]
+                }
+            }
+        },
+        "required": ["scope", "name", "values"]
+    })
+}
+
+/// Returns the static MCP `tools/list` catalog with strict input and output JSON schemas.
 pub fn tool_definitions() -> Value {
+    let var_array_schema = json!({ "type": "array", "items": var_entry_schema() });
+    let nullable_string = json!({ "type": ["string", "null"] });
+    let string_array = json!({ "type": "array", "items": { "type": "string" } });
+
     json!({
         "tools": [
             {
@@ -100,6 +141,31 @@ pub fn tool_definitions() -> Value {
                         }
                     },
                     "required": ["launch_argv"]
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "schema_version": { "type": "integer" },
+                        "outcome": { "type": "string" },
+                        "outcome_detail": { "type": "string" },
+                        "world_size": { "type": "integer" },
+                        "nodes": { "type": "integer" },
+                        "duration_s": { "type": "number" },
+                        "affected_ranks": nullable_string,
+                        "signal": nullable_string,
+                        "primary_location": nullable_string,
+                        "sites": string_array,
+                        "divergent_vars": var_array_schema,
+                        "divergent_globals": var_array_schema,
+                        "deadlock_summary": nullable_string,
+                        "mpi_state": { "type": "object" },
+                        "optimized_out_fraction": nullable_string,
+                        "stack_tree": { "type": "string" },
+                        "stderr_excerpt": string_array,
+                        "suggested_next_step": { "type": "string" },
+                        "suggestions": string_array
+                    },
+                    "required": ["schema_version", "outcome", "suggested_next_step"]
                 }
             },
             {
@@ -140,6 +206,17 @@ pub fn tool_definitions() -> Value {
                         }
                     },
                     "required": ["launch_argv"]
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "session_id": { "type": "string" },
+                        "output": { "type": "string" },
+                        "stderr": { "type": "string" },
+                        "suggested_next_step": { "type": "string" }
+                    },
+                    "required": ["ok", "session_id", "output", "stderr", "suggested_next_step"]
                 }
             },
             {
@@ -163,6 +240,18 @@ pub fn tool_definitions() -> Value {
                         }
                     },
                     "required": ["command"]
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "session_id": { "type": "string" },
+                        "command": { "type": "string" },
+                        "output": { "type": "string" },
+                        "stderr": { "type": "string" },
+                        "suggested_next_step": { "type": "string" }
+                    },
+                    "required": ["ok", "session_id", "command", "output", "stderr", "suggested_next_step"]
                 }
             },
             {
@@ -176,6 +265,16 @@ pub fn tool_definitions() -> Value {
                             "description": "Defaults to this server's own session."
                         }
                     }
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "session_id": { "type": "string" },
+                        "output": { "type": "string" },
+                        "stderr": { "type": "string" }
+                    },
+                    "required": ["ok", "session_id", "output", "stderr"]
                 }
             },
             {
@@ -189,11 +288,21 @@ pub fn tool_definitions() -> Value {
                             "description": "Defaults to this server's own session."
                         }
                     }
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "session_id": { "type": "string" },
+                        "output": { "type": "string" },
+                        "stderr": { "type": "string" }
+                    },
+                    "required": ["ok", "session_id", "output", "stderr"]
                 }
             },
             {
                 "name": "why_diverged",
-                "description": "High-signal parallel divergence analysis (`why-diverged`) on a stopped `mpidbg session`: returns structured primary_location, divergent_vars, divergent_globals, and suggested_next_step. Prefer calling this BEFORE inspecting raw message queues.",
+                "description": "High-signal parallel divergence analysis (`why-diverged --json`) on a stopped `mpidbg session`: returns structured primary_location, sites, divergence_points, divergent_vars, divergent_globals, and suggested_next_step. Prefer calling this BEFORE inspecting raw message queues.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -206,6 +315,25 @@ pub fn tool_definitions() -> Value {
                             "description": "Optional process set: a rank list in brackets such as \"[0-3]\", or a named set such as \"$faulting\" or \"@$faulting\". Nothing else is accepted."
                         }
                     }
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "session_id": { "type": "string" },
+                        "outcome": { "type": "string" },
+                        "primary_location": nullable_string,
+                        "sites": string_array,
+                        "divergence_points": { "type": "array", "items": { "type": "object" } },
+                        "divergent_vars": var_array_schema,
+                        "divergent_globals": var_array_schema,
+                        "optimized_out_fraction": nullable_string,
+                        "deadlock_summary": nullable_string,
+                        "raw_output": { "type": "string" },
+                        "stderr": { "type": "string" },
+                        "suggested_next_step": { "type": "string" }
+                    },
+                    "required": ["ok", "session_id", "outcome", "divergent_vars", "divergent_globals", "raw_output", "stderr", "suggested_next_step"]
                 }
             },
             {
@@ -219,10 +347,35 @@ pub fn tool_definitions() -> Value {
                             "description": "Defaults to this server's own session."
                         }
                     }
+                },
+                "outputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "session_id": { "type": "string" },
+                        "outcome": { "type": "string" },
+                        "primary_location": nullable_string,
+                        "divergent_vars": var_array_schema,
+                        "divergent_globals": var_array_schema,
+                        "deadlock_summary": nullable_string,
+                        "raw_output": { "type": "string" },
+                        "stderr": { "type": "string" },
+                        "suggested_next_step": { "type": "string" }
+                    },
+                    "required": ["ok", "session_id", "outcome", "divergent_vars", "divergent_globals", "raw_output", "stderr", "suggested_next_step"]
                 }
             }
         ]
     })
+}
+
+fn kill_process_group(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        // SAFETY: plain kill(2) on the process group created via `.process_group(0)`.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
 }
 
 async fn run_mpidbg_subcommand(
@@ -230,7 +383,11 @@ async fn run_mpidbg_subcommand(
     args: &[String],
     cwd: Option<&str>,
     timeout_secs: u64,
-) -> Result<(bool, String, String)> {
+    mut cancel_rx: watch::Receiver<bool>,
+) -> Result<SubcommandOutcome> {
+    if *cancel_rx.borrow() {
+        return Ok(SubcommandOutcome::Cancelled);
+    }
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -238,46 +395,70 @@ async fn run_mpidbg_subcommand(
         .stderr(Stdio::piped())
         // a call that is abandoned (timeout, client gone) must not leave the child running
         .kill_on_drop(true)
-        // its own process group, so a timeout can take the launcher and the ranks down with it
+        // its own process group, so a timeout or cancellation takes the launcher and ranks down with it
         .process_group(0);
     if let Some(dir) = cwd.filter(|s| !s.trim().is_empty()) {
         cmd.current_dir(dir);
     }
     // Failing to start and timing out are results of the tool call (`isError`), not JSON-RPC protocol errors.
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return Ok((
-                false,
-                String::new(),
-                format!("failed to start {}: {e}", exe.display()),
-            ))
+            return Ok(SubcommandOutcome::Completed {
+                ok: false,
+                stdout: String::new(),
+                stderr: format!("failed to start {}: {e}", exe.display()),
+            });
         }
     };
     let pid = child.id();
-    match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
-        Ok(out) => {
-            let out = out.context("waiting for the mpidbg command")?;
-            Ok((
-                out.status.success(),
-                String::from_utf8_lossy(&out.stdout).into_owned(),
-                String::from_utf8_lossy(&out.stderr).into_owned(),
-            ))
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe.take() {
+            let _ = s.read_to_end(&mut buf).await;
         }
-        Err(_) => {
-            if let Some(pid) = pid {
-                // SAFETY: plain kill(2) on the process group created above.
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                }
-            }
-            Ok((
-                false,
-                String::new(),
-                format!(
+        buf
+    });
+    let err_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe.take() {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    tokio::select! {
+        wait_res = child.wait() => {
+            let status = wait_res.context("waiting for the mpidbg command")?;
+            let out = out_task.await.unwrap_or_default();
+            let err = err_task.await.unwrap_or_default();
+            Ok(SubcommandOutcome::Completed {
+                ok: status.success(),
+                stdout: String::from_utf8_lossy(&out).into_owned(),
+                stderr: String::from_utf8_lossy(&err).into_owned(),
+            })
+        }
+        _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
+            kill_process_group(pid);
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
+            Ok(SubcommandOutcome::Completed {
+                ok: false,
+                stdout: String::new(),
+                stderr: format!(
                     "the mpidbg command timed out after {timeout_secs}s; it and its process group were killed"
                 ),
-            ))
+            })
+        }
+        _ = cancel_rx.wait_for(|&cancelled| cancelled) => {
+            kill_process_group(pid);
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
+            Ok(SubcommandOutcome::Cancelled)
         }
     }
 }
@@ -324,8 +505,7 @@ fn default_session_id() -> String {
     format!("mcp-{}", std::process::id())
 }
 
-/// `launch_argv`: a non-empty array in which every element is a string. A model that sends a number among the
-/// strings gets an error instead of a launcher command with the argument silently missing.
+/// `launch_argv`: a non-empty array in which every element is a string.
 fn launch_argv_of(args: &Value) -> std::result::Result<Vec<String>, String> {
     let arr = args
         .get("launch_argv")
@@ -363,8 +543,7 @@ fn opt_u64(args: &Value, key: &str, default: u64, min: u64) -> std::result::Resu
 }
 
 /// The `scope` of `why_diverged`: a rank list in brackets (`[0-3]`), or a named process set (`$faulting`,
-/// `@$faulting`), and nothing else. The value is placed in front of `why-diverged` in a command line that the
-/// session server splits at `;` and newlines, so anything more would let a "read-only" tool run any command.
+/// `@$faulting`), and nothing else.
 fn scope_of(args: &Value) -> std::result::Result<Option<String>, String> {
     let s = match args.get("scope") {
         None | Some(Value::Null) => return Ok(None),
@@ -431,83 +610,6 @@ fn summarize_deadlock_from_digest(d: &AgentDigestJson) -> Option<String> {
     None
 }
 
-fn parse_why_diverged_text(raw: &str) -> (Option<String>, Value, Value) {
-    let mut primary_location: Option<String> = None;
-    let mut divergent_vars: Vec<Value> = Vec::new();
-    let mut divergent_globals: Vec<Value> = Vec::new();
-    let mut in_locals = false;
-    let mut in_globals = false;
-    let mut current_scope = String::new();
-
-    for line in raw.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("=== Call-Stack Divergence in `") {
-            if primary_location.is_none() {
-                primary_location = Some(rest.trim_end_matches(" ===").replace('`', ""));
-            }
-            in_locals = false;
-            in_globals = false;
-        } else if t.starts_with("Divergent Variables in `") {
-            current_scope = t
-                .strip_prefix("Divergent Variables in `")
-                .and_then(|s| s.split_once('`'))
-                .map(|(f, _)| f.to_string())
-                .unwrap_or_else(|| "frame".into());
-            in_locals = true;
-            in_globals = false;
-        } else if t.starts_with("Divergent Variables in Innermost") {
-            current_scope = "innermost_user".into();
-            in_locals = true;
-            in_globals = false;
-        } else if t.starts_with("Divergent Globals") {
-            in_locals = false;
-            in_globals = true;
-        } else if t.starts_with("Uniform Variables") || t.starts_with("---") || t.starts_with("===")
-        {
-            in_locals = false;
-            in_globals = false;
-        } else if in_locals {
-            if let Some((ranks, rest)) = t.split_once("]: ") {
-                if ranks.starts_with('[') {
-                    if let Some((name, val)) = rest.split_once(" = ") {
-                        divergent_vars.push(json!({
-                            "scope": current_scope,
-                            "name": name.trim(),
-                            "ranks": format!("{ranks}]"),
-                            "value": val.trim(),
-                        }));
-                    }
-                }
-            }
-        } else if in_globals {
-            if let Some((name, rest)) = t.split_once(": ") {
-                let mut vals = Vec::new();
-                for tok in rest.split_whitespace() {
-                    if let Some((ranks, val)) = tok.split_once('=') {
-                        if ranks.starts_with('[') && ranks.ends_with(']') {
-                            vals.push(json!({ "ranks": ranks, "value": val }));
-                        }
-                    }
-                }
-                if !vals.is_empty() {
-                    divergent_globals.push(json!({
-                        "name": name.trim(),
-                        "values": vals,
-                    }));
-                }
-            }
-        } else if primary_location.is_none() && t.starts_with('[') && t.contains("]: #") {
-            primary_location = Some(t.to_string());
-        }
-    }
-
-    (
-        primary_location,
-        Value::Array(divergent_vars),
-        Value::Array(divergent_globals),
-    )
-}
-
 fn summarize_deadlock_text(raw: &str) -> Option<String> {
     let mut parts = Vec::new();
     for line in raw.lines() {
@@ -529,6 +631,62 @@ fn summarize_deadlock_text(raw: &str) -> Option<String> {
     }
 }
 
+fn build_why_diverged_payload(
+    id: &str,
+    ok: bool,
+    stdout: &str,
+    stderr: &str,
+) -> (Value, bool) {
+    let parsed = ok
+        .then(|| serde_json::from_str::<WhyDivergedReport>(stdout.trim()).ok())
+        .flatten();
+    if let Some(rep) = parsed {
+        let next = if rep.primary_location.is_some() {
+            "Read the source file around `primary_location` and trace why `divergent_vars` / `divergent_globals` differ across ranks before inspecting raw MPI queues."
+        } else {
+            "No call-stack divergence was reported (the ranks may be at the same call site): inspect `divergent_vars` or call `deadlock` to check wait-for cycles and collective mismatches."
+        };
+        let payload = json!({
+            "ok": true,
+            "session_id": id,
+            "outcome": "diverged_analysis",
+            "primary_location": rep.primary_location,
+            "sites": rep.sites,
+            "divergence_points": rep.divergence_points,
+            "divergent_vars": rep.divergent_vars,
+            "divergent_globals": rep.divergent_globals,
+            "optimized_out_fraction": rep.optimized_out_fraction,
+            "deadlock_summary": Value::Null,
+            "raw_output": cap_text(rep.text.trim()),
+            "stderr": cap_text(stderr.trim()),
+            "suggested_next_step": next,
+        });
+        (payload, false)
+    } else {
+        let err_note = if ok {
+            "Failed to parse structured JSON from `why-diverged --json`; inspect `raw_output` and `stderr`."
+        } else {
+            "The command failed: read `stderr`, and check with `session_status` that the session is running and the ranks are stopped."
+        };
+        let payload = json!({
+            "ok": false,
+            "session_id": id,
+            "outcome": "error",
+            "primary_location": Value::Null,
+            "sites": [],
+            "divergence_points": [],
+            "divergent_vars": [],
+            "divergent_globals": [],
+            "optimized_out_fraction": Value::Null,
+            "deadlock_summary": Value::Null,
+            "raw_output": cap_text(stdout.trim()),
+            "stderr": cap_text(stderr.trim()),
+            "suggested_next_step": err_note,
+        });
+        (payload, true)
+    }
+}
+
 fn wrap_tool_result(structured: Value, is_error: bool) -> Value {
     let text = structured.to_string();
     json!({
@@ -539,11 +697,15 @@ fn wrap_tool_result(structured: Value, is_error: bool) -> Value {
 }
 
 /// A tool result for a call whose arguments were rejected.
-fn bad_args(msg: impl Into<String>) -> Result<Value> {
-    Ok(wrap_tool_result(json!({ "error": msg.into() }), true))
+fn bad_args(msg: impl Into<String>) -> Result<Option<Value>> {
+    Ok(Some(wrap_tool_result(json!({ "error": msg.into() }), true)))
 }
 
-async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
+async fn handle_tool_call(
+    exe: &PathBuf,
+    params: &Value,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<Option<Value>> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -572,9 +734,6 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
             };
             let cwd = args.get("cwd").and_then(Value::as_str);
 
-            // The digest files hold debuggee memory and strings: they go into the private runtime directory, and
-            // if there is none (it refuses a directory owned by someone else) the call fails instead of writing
-            // them somewhere world-readable.
             let out_dir = match mpidbg_protocol::secure_runtime_dir() {
                 Ok(d) => d,
                 Err(e) => {
@@ -609,18 +768,20 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
             cli_args.push("--".into());
             cli_args.extend(launch_argv);
 
-            let (ok, stdout, stderr) =
-                run_mpidbg_subcommand(exe, &cli_args, cwd, max_time.saturating_add(30)).await?;
-            // Clean up temporary report files after reading stdout JSON.
+            let outcome =
+                run_mpidbg_subcommand(exe, &cli_args, cwd, max_time.saturating_add(30), cancel_rx)
+                    .await?;
             for ext in ["md", "html", "json", "digest.json"] {
                 let _ = std::fs::remove_file(format!("{}.{ext}", out_base.display()));
             }
+            let (ok, stdout, stderr) = match outcome {
+                SubcommandOutcome::Cancelled => return Ok(None),
+                SubcommandOutcome::Completed { ok, stdout, stderr } => (ok, stdout, stderr),
+            };
 
             match serde_json::from_str::<AgentDigestJson>(stdout.trim()) {
                 Ok(digest) => {
                     let deadlock_summary = summarize_deadlock_from_digest(&digest);
-                    // The digest's own suggestions are command lines for the `mpidbg` CLI (`diff-run`, `--repeat`),
-                    // which this server does not expose: offer the first one only if it names no CLI command.
                     let suggested_next_step = digest
                         .suggestions
                         .iter()
@@ -651,9 +812,9 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
                         "suggested_next_step": suggested_next_step,
                         "suggestions": digest.suggestions,
                     });
-                    Ok(wrap_tool_result(payload, false))
+                    Ok(Some(wrap_tool_result(payload, false)))
                 }
-                Err(e) => Ok(wrap_tool_result(
+                Err(e) => Ok(Some(wrap_tool_result(
                     json!({
                         "outcome": "error",
                         "error": format!("failed to parse --agent --json output: {e}"),
@@ -663,7 +824,7 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
                         "suggested_next_step": "Check launch_argv and stderr; ensure the binary exists and mpirun/srun is in PATH."
                     }),
                     true,
-                )),
+                ))),
             }
         }
         "session_start" => {
@@ -703,11 +864,15 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
             cli_args.push("--".into());
             cli_args.extend(launch_argv);
 
-            let (ok, stdout, stderr) = run_mpidbg_subcommand(exe, &cli_args, cwd, 120).await?;
+            let (ok, stdout, stderr) =
+                match run_mpidbg_subcommand(exe, &cli_args, cwd, 120, cancel_rx).await? {
+                    SubcommandOutcome::Cancelled => return Ok(None),
+                    SubcommandOutcome::Completed { ok, stdout, stderr } => (ok, stdout, stderr),
+                };
             if ok {
                 remember_session(id);
             }
-            Ok(wrap_tool_result(
+            Ok(Some(wrap_tool_result(
                 json!({
                     "ok": ok,
                     "session_id": id,
@@ -720,7 +885,7 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
                     }
                 }),
                 !ok,
-            ))
+            )))
         }
         "session_exec" => {
             let id = match session_id_of(&args) {
@@ -734,10 +899,10 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
                 .unwrap_or("")
                 .trim();
             if command.is_empty() {
-                return Ok(wrap_tool_result(
+                return Ok(Some(wrap_tool_result(
                     json!({ "error": "command must be non-empty" }),
                     true,
-                ));
+                )));
             }
             if command.starts_with('-') {
                 return bad_args("command must not start with `-`");
@@ -756,7 +921,11 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
             }
             cli_args.push(command.into());
             let wall = timeout.map(|t| t.saturating_add(30)).unwrap_or(120);
-            let (ok, stdout, stderr) = run_mpidbg_subcommand(exe, &cli_args, None, wall).await?;
+            let (ok, stdout, stderr) =
+                match run_mpidbg_subcommand(exe, &cli_args, None, wall, cancel_rx).await? {
+                    SubcommandOutcome::Cancelled => return Ok(None),
+                    SubcommandOutcome::Completed { ok, stdout, stderr } => (ok, stdout, stderr),
+                };
             let next = if stdout.contains("No stop or exit within the hang timeout") {
                 "The job hung and is now stopped: call `why_diverged` first to inspect the branch and variable divergence, then `deadlock` if needed."
             } else if stdout
@@ -767,7 +936,7 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
             } else {
                 "Call `why_diverged` to compare stopped ranks, or `session_stop` when finished."
             };
-            Ok(wrap_tool_result(
+            Ok(Some(wrap_tool_result(
                 json!({
                     "ok": ok,
                     "session_id": id,
@@ -777,7 +946,7 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
                     "suggested_next_step": next,
                 }),
                 !ok,
-            ))
+            )))
         }
         "session_status" => {
             let id = match session_id_of(&args) {
@@ -786,8 +955,12 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
             };
             let id = id.as_str();
             let cli_args = vec!["session".into(), "status".into(), "--id".into(), id.into()];
-            let (ok, stdout, stderr) = run_mpidbg_subcommand(exe, &cli_args, None, 30).await?;
-            Ok(wrap_tool_result(
+            let (ok, stdout, stderr) =
+                match run_mpidbg_subcommand(exe, &cli_args, None, 30, cancel_rx).await? {
+                    SubcommandOutcome::Cancelled => return Ok(None),
+                    SubcommandOutcome::Completed { ok, stdout, stderr } => (ok, stdout, stderr),
+                };
+            Ok(Some(wrap_tool_result(
                 json!({
                     "ok": ok,
                     "session_id": id,
@@ -795,7 +968,7 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
                     "stderr": cap_text(stderr.trim()),
                 }),
                 !ok,
-            ))
+            )))
         }
         "session_stop" => {
             let id = match session_id_of(&args) {
@@ -804,11 +977,15 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
             };
             let id = id.as_str();
             let cli_args = vec!["session".into(), "stop".into(), "--id".into(), id.into()];
-            let (ok, stdout, stderr) = run_mpidbg_subcommand(exe, &cli_args, None, 30).await?;
+            let (ok, stdout, stderr) =
+                match run_mpidbg_subcommand(exe, &cli_args, None, 30, cancel_rx).await? {
+                    SubcommandOutcome::Cancelled => return Ok(None),
+                    SubcommandOutcome::Completed { ok, stdout, stderr } => (ok, stdout, stderr),
+                };
             if ok {
                 forget_session(id);
             }
-            Ok(wrap_tool_result(
+            Ok(Some(wrap_tool_result(
                 json!({
                     "ok": ok,
                     "session_id": id,
@@ -816,7 +993,7 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
                     "stderr": cap_text(stderr.trim()),
                 }),
                 !ok,
-            ))
+            )))
         }
         "why_diverged" => {
             let id = match session_id_of(&args) {
@@ -825,8 +1002,8 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
             };
             let id = id.as_str();
             let cmd_str = match scope_of(&args) {
-                Ok(Some(s)) => format!("{s} why-diverged"),
-                Ok(None) => "why-diverged".to_string(),
+                Ok(Some(s)) => format!("{s} why-diverged --json"),
+                Ok(None) => "why-diverged --json".to_string(),
                 Err(e) => return bad_args(e),
             };
             let cli_args = vec![
@@ -836,31 +1013,13 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
                 id.into(),
                 cmd_str,
             ];
-            let (ok, stdout, stderr) = run_mpidbg_subcommand(exe, &cli_args, None, 60).await?;
-            let (primary_location, divergent_vars, divergent_globals) =
-                parse_why_diverged_text(&stdout);
-            let next = if !ok {
-                "The command failed: read `stderr`, and check with `session_status` that the session is running and the ranks are stopped."
-            } else if primary_location.is_some() {
-                "Read the source file around `primary_location` and trace why `divergent_vars` / `divergent_globals` differ across ranks before inspecting raw MPI queues."
-            } else {
-                "No call-stack divergence was reported (the ranks may be at the same call site): inspect `divergent_vars` or call `deadlock` to check wait-for cycles and collective mismatches."
-            };
-            Ok(wrap_tool_result(
-                json!({
-                    "ok": ok,
-                    "session_id": id,
-                    "outcome": if ok { "diverged_analysis" } else { "error" },
-                    "primary_location": primary_location,
-                    "divergent_vars": divergent_vars,
-                    "divergent_globals": divergent_globals,
-                    "deadlock_summary": Value::Null,
-                    "raw_output": cap_text(stdout.trim()),
-                    "stderr": cap_text(stderr.trim()),
-                    "suggested_next_step": next,
-                }),
-                !ok,
-            ))
+            let (ok, stdout, stderr) =
+                match run_mpidbg_subcommand(exe, &cli_args, None, 60, cancel_rx).await? {
+                    SubcommandOutcome::Cancelled => return Ok(None),
+                    SubcommandOutcome::Completed { ok, stdout, stderr } => (ok, stdout, stderr),
+                };
+            let (payload, is_err) = build_why_diverged_payload(id, ok, &stdout, &stderr);
+            Ok(Some(wrap_tool_result(payload, is_err)))
         }
         "deadlock" => {
             let id = match session_id_of(&args) {
@@ -875,7 +1034,11 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
                 id.into(),
                 "deadlock".into(),
             ];
-            let (ok, stdout, stderr) = run_mpidbg_subcommand(exe, &cli_args, None, 60).await?;
+            let (ok, stdout, stderr) =
+                match run_mpidbg_subcommand(exe, &cli_args, None, 60, cancel_rx).await? {
+                    SubcommandOutcome::Cancelled => return Ok(None),
+                    SubcommandOutcome::Completed { ok, stdout, stderr } => (ok, stdout, stderr),
+                };
             let summary = summarize_deadlock_text(&stdout);
             let next = if !ok {
                 "The command failed: read `stderr`, and check with `session_status` that the session is running."
@@ -884,7 +1047,7 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
             } else {
                 "No wait-for cycle was found in the tracked queues (a session started with msgq=false has no queue data to analyse); call `why_diverged` to see where ranks are stopped."
             };
-            Ok(wrap_tool_result(
+            Ok(Some(wrap_tool_result(
                 json!({
                     "ok": ok,
                     "session_id": id,
@@ -898,78 +1061,145 @@ async fn handle_tool_call(exe: &PathBuf, params: &Value) -> Result<Value> {
                     "suggested_next_step": next,
                 }),
                 !ok,
-            ))
+            )))
         }
         other => anyhow::bail!("unknown tool `{other}`"),
     }
 }
 
-/// Processes a single JSON-RPC 2.0 request line and returns `Some(response)` for requests
-/// (or `None` for notifications with no `id`).
-async fn dispatch_request(exe: &PathBuf, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
-    let id = req.id?;
-    let resp = match req.method.as_str() {
-        "initialize" => JsonRpcResponse {
-            jsonrpc: "2.0",
-            id,
-            result: Some(json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "mpidbg",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            })),
-            error: None,
-        },
-        "ping" => JsonRpcResponse {
-            jsonrpc: "2.0",
-            id,
-            result: Some(json!({})),
-            error: None,
-        },
-        "tools/list" => JsonRpcResponse {
-            jsonrpc: "2.0",
-            id,
-            result: Some(tool_definitions()),
-            error: None,
-        },
-        "tools/call" => match handle_tool_call(exe, &req.params).await {
-            Ok(result) => JsonRpcResponse {
+fn request_id_key(id: &Value) -> String {
+    serde_json::to_string(id).unwrap_or_default()
+}
+
+fn send_response(out_tx: &mpsc::UnboundedSender<String>, resp: &JsonRpcResponse) {
+    if let Ok(line) = serde_json::to_string(resp) {
+        let _ = out_tx.send(line);
+    }
+}
+
+/// Processes a single JSON-RPC 2.0 request line, spawning `tools/call` concurrently so slow calls
+/// never block control requests or `notifications/cancelled`.
+async fn dispatch_message(
+    exe: &PathBuf,
+    req: JsonRpcRequest,
+    out_tx: &mpsc::UnboundedSender<String>,
+    in_flight: &InFlightMap,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) {
+    if req.method == "notifications/cancelled" {
+        if let Some(req_id) = req.params.get("requestId") {
+            let key = request_id_key(req_id);
+            if let Some(tx) = in_flight.lock().await.remove(&key) {
+                let _ = tx.send(true);
+            }
+        }
+        return;
+    }
+
+    let Some(id) = req.id else {
+        return;
+    };
+
+    match req.method.as_str() {
+        "initialize" => send_response(
+            out_tx,
+            &JsonRpcResponse {
                 jsonrpc: "2.0",
                 id,
-                result: Some(result),
+                result: Some(json!({
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "mpidbg",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                })),
                 error: None,
             },
-            Err(e) => JsonRpcResponse {
+        ),
+        "ping" => send_response(
+            out_tx,
+            &JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: Some(json!({})),
+                error: None,
+            },
+        ),
+        "tools/list" => send_response(
+            out_tx,
+            &JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: Some(tool_definitions()),
+                error: None,
+            },
+        ),
+        "tools/call" => {
+            let key = request_id_key(&id);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            in_flight.lock().await.insert(key.clone(), cancel_tx);
+
+            let exe = exe.clone();
+            let params = req.params;
+            let out_tx = out_tx.clone();
+            let in_flight = Arc::clone(in_flight);
+            tasks.retain(|h| !h.is_finished());
+            let handle = tokio::spawn(async move {
+                let res = handle_tool_call(&exe, &params, cancel_rx).await;
+                let removed = in_flight.lock().await.remove(&key);
+                if removed.is_none() {
+                    // Request was cancelled while finishing; per MCP spec, emit no response.
+                    return;
+                }
+                match res {
+                    Ok(Some(result)) => send_response(
+                        &out_tx,
+                        &JsonRpcResponse {
+                            jsonrpc: "2.0",
+                            id,
+                            result: Some(result),
+                            error: None,
+                        },
+                    ),
+                    Ok(None) => {}
+                    Err(e) => send_response(
+                        &out_tx,
+                        &JsonRpcResponse {
+                            jsonrpc: "2.0",
+                            id,
+                            result: None,
+                            error: Some(JsonRpcError {
+                                code: -32602,
+                                message: format!("{e:#}"),
+                            }),
+                        },
+                    ),
+                }
+            });
+            tasks.push(handle);
+        }
+        other => send_response(
+            out_tx,
+            &JsonRpcResponse {
                 jsonrpc: "2.0",
                 id,
                 result: None,
                 error: Some(JsonRpcError {
-                    code: -32602,
-                    message: format!("{e:#}"),
+                    code: -32601,
+                    message: format!("Method not found: {other}"),
                 }),
             },
-        },
-        other => JsonRpcResponse {
-            jsonrpc: "2.0",
-            id,
-            result: None,
-            error: Some(JsonRpcError {
-                code: -32601,
-                message: format!("Method not found: {other}"),
-            }),
-        },
-    };
-    Some(resp)
+        ),
+    }
 }
 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout until EOF.
 pub async fn run_mcp_stdio() -> Result<()> {
     let exe = std::env::current_exe().context("locating current mpidbg executable")?;
-    let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
@@ -989,51 +1219,80 @@ pub async fn run_mcp_stdio() -> Result<()> {
         }
     });
 
-    let mut stdout = std::io::stdout();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let writer_handle = std::thread::spawn(move || {
+        let mut stdout = std::io::stdout();
+        while let Some(line) = out_rx.blocking_recv() {
+            if writeln!(stdout, "{line}").is_err() || stdout.flush().is_err() {
+                break;
+            }
+        }
+    });
+
+    let in_flight: InFlightMap = Arc::new(AsyncMutex::new(HashMap::new()));
+    let mut tasks = Vec::new();
+
     while let Some(line) = line_rx.recv().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<Value>(trimmed) {
-            Err(e) => Some(JsonRpcResponse {
-                jsonrpc: "2.0",
-                id: Value::Null,
-                result: None,
-                error: Some(JsonRpcError {
-                    code: -32700,
-                    message: format!("Parse error: {e}"),
-                }),
-            }),
-            // valid JSON that is not a request object (a batch array, no `method`): -32600, not a parse error
-            Ok(v) => match serde_json::from_value::<JsonRpcRequest>(v.clone()) {
-                Ok(req) => dispatch_request(&exe, req).await,
-                Err(e) => Some(JsonRpcResponse {
+        match serde_json::from_str::<Value>(trimmed) {
+            Err(e) => send_response(
+                &out_tx,
+                &JsonRpcResponse {
                     jsonrpc: "2.0",
-                    id: v.get("id").cloned().unwrap_or(Value::Null),
+                    id: Value::Null,
                     result: None,
                     error: Some(JsonRpcError {
-                        code: -32600,
-                        message: format!("Invalid Request: {e}"),
+                        code: -32700,
+                        message: format!("Parse error: {e}"),
                     }),
-                }),
+                },
+            ),
+            // valid JSON that is not a request object (a batch array, no `method`): -32600, not a parse error
+            Ok(v) => match serde_json::from_value::<JsonRpcRequest>(v.clone()) {
+                Ok(req) => dispatch_message(&exe, req, &out_tx, &in_flight, &mut tasks).await,
+                Err(e) => send_response(
+                    &out_tx,
+                    &JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: v.get("id").cloned().unwrap_or(Value::Null),
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32600,
+                            message: format!("Invalid Request: {e}"),
+                        }),
+                    },
+                ),
             },
-        };
-        if let Some(r) = resp {
-            let out = serde_json::to_string(&r)?;
-            writeln!(stdout, "{out}")?;
-            stdout.flush()?;
         }
     }
-    // The client has gone away (stdin closed): stop the sessions this server started.
+
+    // The client has gone away (stdin closed): cancel in-flight calls and wait briefly for cleanup.
+    for (_, tx) in in_flight.lock().await.drain() {
+        let _ = tx.send(true);
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        for h in tasks {
+            let _ = h.await;
+        }
+    })
+    .await;
+
+    // Stop any sessions this server started.
     let leftover: Vec<String> = STARTED_SESSIONS
         .lock()
         .map(|v| v.clone())
         .unwrap_or_default();
     for id in leftover {
         let args = vec!["session".into(), "stop".into(), "--id".into(), id];
-        let _ = run_mpidbg_subcommand(&exe, &args, None, 30).await;
+        let (_tx, rx) = watch::channel(false);
+        let _ = run_mpidbg_subcommand(&exe, &args, None, 30, rx).await;
     }
+
+    drop(out_tx);
+    let _ = writer_handle.join();
     Ok(())
 }
 
@@ -1042,7 +1301,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_tool_catalog_exposes_all_seven_typed_tools() {
+    fn mcp_tool_catalog_exposes_all_seven_typed_tools_with_output_schemas() {
         let catalog = tool_definitions();
         let tools = catalog["tools"].as_array().expect("tools array");
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
@@ -1061,6 +1320,9 @@ mod tests {
         for t in tools {
             assert!(t["description"].as_str().is_some_and(|s| !s.is_empty()));
             assert_eq!(t["inputSchema"]["type"], "object");
+            assert_eq!(t["outputSchema"]["type"], "object");
+            assert!(t["outputSchema"]["properties"].is_object());
+            assert!(t["outputSchema"]["required"].is_array());
         }
     }
 
@@ -1073,7 +1335,6 @@ mod tests {
         assert_eq!(scope(json!("[$faulting]")), Ok(Some("[$faulting]".into())));
         assert_eq!(scope(json!("")), Ok(None));
         assert_eq!(scope_of(&json!({})), Ok(None));
-        // anything that could become a second command, or is not a process set, is refused
         for bad in [
             "[0]; kill",
             "[0]\nkill",
@@ -1099,7 +1360,6 @@ mod tests {
                 "./app".into()
             ])
         );
-        // a number among the strings is an error, not an argument that silently disappears
         assert!(launch_argv_of(&json!({ "launch_argv": ["mpirun", "-np", 4, "./app"] })).is_err());
         assert!(launch_argv_of(&json!({ "launch_argv": [] })).is_err());
         assert!(launch_argv_of(&json!({})).is_err());
@@ -1135,24 +1395,59 @@ mod tests {
     }
 
     #[test]
-    fn parses_why_diverged_and_deadlock_outputs_into_structured_fields() {
-        let sample = "\
-=== Call-Stack Divergence in `solve` (solver.c) — 4 ranks [0-3] ===
-  ├─► [0-2] (3 rank(s)) at line 42: `MPI_Allreduce`
-  ├─► [3] (1 rank(s)) at line 48: `finish`
-  Divergent Variables in `solve`:
-    [0-2]: active = 1
-    [3]: active = 0
-  Divergent Globals (program variables that differ across ranks):
-    g_step: [0-2]=5 [3]=4
-";
-        let (loc, vars, globs) = parse_why_diverged_text(sample);
-        assert_eq!(loc.as_deref(), Some("solve (solver.c) — 4 ranks [0-3]"));
-        assert_eq!(vars.as_array().unwrap().len(), 2);
-        assert_eq!(globs.as_array().unwrap().len(), 1);
+    fn builds_why_diverged_payload_from_structured_json_report() {
+        let rep = WhyDivergedReport {
+            primary_location: Some("solve (solver.c) — 4 ranks [0-3]".into()),
+            sites: vec!["[0-2] (3 rank(s)) at line 42: `MPI_Allreduce`".into()],
+            divergence_points: Vec::new(),
+            divergent_vars: vec![mpidbg_coord::command_engine::WhyDivergedVarEntry {
+                scope: "solve".into(),
+                name: "active".into(),
+                values: vec![mpidbg_coord::command_engine::WhyDivergedVarBucket {
+                    ranks: "[0-2]".into(),
+                    value: "1".into(),
+                }],
+            }],
+            divergent_globals: vec![mpidbg_coord::command_engine::WhyDivergedVarEntry {
+                scope: "global".into(),
+                name: "g_step".into(),
+                values: vec![mpidbg_coord::command_engine::WhyDivergedVarBucket {
+                    ranks: "[3]".into(),
+                    value: "4".into(),
+                }],
+            }],
+            optimized_out_fraction: Some("1/4".into()),
+            text: "=== Call-Stack Divergence in `solve` ===".into(),
+        };
+        let raw_json = serde_json::to_string(&rep).unwrap();
+        let (payload, is_err) = build_why_diverged_payload("s1", true, &raw_json, "");
+        assert!(!is_err);
+        assert_eq!(
+            payload["primary_location"].as_str(),
+            Some("solve (solver.c) — 4 ranks [0-3]")
+        );
+        assert_eq!(payload["divergent_vars"][0]["name"], "active");
+        assert_eq!(payload["divergent_globals"][0]["name"], "g_step");
+        assert_eq!(payload["optimized_out_fraction"], "1/4");
 
         let dl = "INCOMPLETE COLLECTIVE: MPI_Barrier on MPI_COMM_WORLD (seq #1)\nDEADLOCK: 4 ranks can never proceed: [0-3]\n";
         let sum = summarize_deadlock_text(dl).unwrap();
         assert!(sum.contains("INCOMPLETE COLLECTIVE") && sum.contains("DEADLOCK:"));
+    }
+
+    #[tokio::test]
+    async fn cancellation_kills_child_process_group_promptly() {
+        let exe = PathBuf::from("/bin/sh");
+        let args = vec!["-c".into(), "sleep 30".into()];
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let started = std::time::Instant::now();
+        let handle = tokio::spawn(async move {
+            run_mpidbg_subcommand(&exe, &args, None, 60, cancel_rx).await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel_tx.send(true).unwrap();
+        let outcome = handle.await.unwrap().unwrap();
+        assert!(matches!(outcome, SubcommandOutcome::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

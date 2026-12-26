@@ -62,15 +62,20 @@ def rpc(method, params=None):
 
 try:
     print("=== 1. MCP initialize + tools/list")
-    init = rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
+    init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}})
     assert init["serverInfo"]["name"] == "mpidbg", init
+    assert init["protocolVersion"] == "2025-06-18", init
     proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
     proc.stdin.flush()
 
     tl = rpc("tools/list")
     names = [t["name"] for t in tl["tools"]]
     assert names == ["triage_run", "session_start", "session_exec", "session_status", "session_stop", "why_diverged", "deadlock"], names
-    print("  ok: 7 typed MCP tools registered")
+    for t in tl["tools"]:
+        assert t["outputSchema"]["type"] == "object", t
+        assert t["outputSchema"]["properties"], t
+        assert t["outputSchema"]["required"], t
+    print("  ok: 7 typed MCP tools registered with outputSchema")
 
     print("=== 2. MCP triage_run on 2-rank MPI hang/deadlock")
     dl = rpc("tools/call", {
@@ -132,6 +137,8 @@ try:
 
     wd = rpc("tools/call", {"name": "why_diverged", "arguments": {"session_id": sid}})
     assert not wd["isError"] and wd["structuredContent"]["ok"], wd
+    assert isinstance(wd["structuredContent"]["sites"], list), wd
+    assert isinstance(wd["structuredContent"]["divergence_points"], list), wd
     assert wd["structuredContent"]["suggested_next_step"], wd
 
     dd = rpc("tools/call", {"name": "deadlock", "arguments": {"session_id": sid}})
@@ -167,6 +174,35 @@ try:
     resp = json.loads(proc.stdout.readline())
     assert resp.get("error", {}).get("code") == -32600, resp
     print("  ok: bad scope, argv, session id, minimum, unknown tool and non-request JSON are all rejected")
+
+    print("=== 6. concurrent dispatch and notifications/cancelled")
+    import time
+    req_id += 1
+    slow_id = req_id
+    proc.stdin.write(json.dumps({
+        "jsonrpc": "2.0",
+        "id": slow_id,
+        "method": "tools/call",
+        "params": {
+            "name": "triage_run",
+            "arguments": {"launch_argv": ["sleep", "20"], "msgq": False, "hang_timeout": 25, "max_time": 40},
+        },
+    }) + "\n")
+    proc.stdin.flush()
+    t0 = time.monotonic()
+    ping_res = rpc("ping")
+    elapsed = time.monotonic() - t0
+    assert ping_res == {} and elapsed < 2.0, f"ping blocked by slow call: {elapsed:.2f}s"
+    # Cancel the slow request; no response should be emitted for slow_id.
+    proc.stdin.write(json.dumps({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": {"requestId": slow_id, "reason": "e2e cancel test"},
+    }) + "\n")
+    proc.stdin.flush()
+    time.sleep(0.3)
+    assert rpc("ping") == {}
+    print(f"  ok: ping returned in {elapsed:.3f}s while slow call was in flight; cancellation handled cleanly")
 finally:
     proc.stdin.close()
     proc.wait(timeout=15)

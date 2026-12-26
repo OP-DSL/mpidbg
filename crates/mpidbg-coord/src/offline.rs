@@ -104,6 +104,9 @@ pub struct RootCause {
     pub location: Option<String>,
     pub details: Vec<String>,
     pub stack_tree: String,
+    /// Structured divergence analysis captured directly alongside `details` (`WI-100`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divergence: Option<crate::command_engine::WhyDivergedReport>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -457,6 +460,7 @@ pub fn analyze_hang(tree: &ParallelStackTree, live: &RankSet) -> RootCause {
         location: blocked.first().map(|(d, _)| d.clone()),
         details,
         stack_tree: render_numbered_stack_tree(tree),
+        divergence: None,
     }
 }
 
@@ -472,11 +476,12 @@ pub async fn hang_root_cause(
     let mut ran = Vec::new();
     let mut rc = analyze_hang(tree, live);
     if live.len() >= 2 {
-        if let Ok(div_txt) =
-            crate::command_engine::analyze_why_diverged(sess, live, Some(tree)).await
+        if let Ok(div_rep) =
+            crate::command_engine::analyze_why_diverged_structured(sess, live, Some(tree)).await
         {
-            ran.push(("why-diverged".to_string(), div_txt.clone()));
-            rc.details.extend(div_txt.lines().map(String::from));
+            ran.push(("why-diverged".to_string(), div_rep.text.clone()));
+            rc.details.extend(div_rep.text.lines().map(String::from));
+            rc.divergence = Some(div_rep);
         }
     }
     // Message queues + wait-for graph: name the cycle when there is one.
@@ -873,13 +878,15 @@ async fn fault_root_cause(
         locals_lines.extend(txt.lines().map(String::from));
     }
     let mut div_lines: Vec<String> = Vec::new();
+    let mut divergence = None;
     if all.len() >= 2 {
-        if let Ok(div_txt) =
-            crate::command_engine::analyze_why_diverged(sess, &all, Some(&tree)).await
+        if let Ok(div_rep) =
+            crate::command_engine::analyze_why_diverged_structured(sess, &all, Some(&tree)).await
         {
             rec.log("command", "why-diverged");
-            rec.log("output", div_txt.clone());
-            div_lines.extend(div_txt.lines().map(String::from));
+            rec.log("output", div_rep.text.clone());
+            div_lines.extend(div_rep.text.lines().map(String::from));
+            divergence = Some(div_rep);
         }
     }
     // The calls that feed the faulting statement, with per-rank return values (WI-061). It runs last, because it
@@ -914,6 +921,7 @@ async fn fault_root_cause(
         location,
         details,
         stack_tree: render_numbered_stack_tree(&tree),
+        divergence,
     }
 }
 
@@ -1009,6 +1017,7 @@ pub async fn run_offline(
                     "Ranks did not return from MPI_Init within --max-time; raise --max-time (or MPIDBG_INIT_WAIT) for slow launchers.".into(),
                 ],
                 stack_tree: String::new(),
+                divergence: None,
             };
             rec.set_outcome("startup_timeout", summary, Some(rc));
             if let Some(h) = sampler {
@@ -1112,6 +1121,7 @@ pub async fn run_offline(
                     location: None,
                     details: history.iter().map(|h| label_history(h)).collect(),
                     stack_tree: String::new(),
+                    divergence: None,
                 };
                 rec.set_outcome("fault", summary, Some(rc));
             } else if bad.is_empty() {
@@ -1140,6 +1150,7 @@ pub async fn run_offline(
                         .chain(std::iter::once("The process left through exit()/return with a non-zero status, typically before MPI_Finalize; the launcher then tears the job down.".to_string()))
                         .collect(),
                     stack_tree: String::new(),
+                    divergence: None,
                 };
                 let mut rc = rc;
                 if let Some(cap) = &raise_cap {
@@ -1312,6 +1323,7 @@ pub async fn run_offline(
                         location: Some(rep.location.clone()),
                         details: rep.excerpt.lines().map(String::from).collect(),
                         stack_tree: String::new(),
+                        divergence: None,
                     }),
                 );
             }
@@ -1761,6 +1773,44 @@ pub fn build_agent_digest_json(lb: &Logbook) -> AgentDigestJson {
 
         let mut current_var_scope: Option<String> = None;
         let mut in_globals = false;
+        let has_structured_div = rc.divergence.is_some();
+        if let Some(div) = &rc.divergence {
+            for s in &div.sites {
+                let s = short_paths(s);
+                if !sites.contains(&s) {
+                    sites.push(s);
+                }
+            }
+            for v in &div.divergent_vars {
+                divergent_vars.push(AgentVarEntry {
+                    scope: v.scope.clone(),
+                    name: v.name.clone(),
+                    values: v
+                        .values
+                        .iter()
+                        .map(|b| AgentVarBucket {
+                            ranks: b.ranks.clone(),
+                            value: b.value.clone(),
+                        })
+                        .collect(),
+                });
+            }
+            for v in &div.divergent_globals {
+                divergent_globals.push(AgentVarEntry {
+                    scope: v.scope.clone(),
+                    name: v.name.clone(),
+                    values: v
+                        .values
+                        .iter()
+                        .map(|b| AgentVarBucket {
+                            ranks: b.ranks.clone(),
+                            value: b.value.clone(),
+                        })
+                        .collect(),
+                });
+            }
+            optimized_out_fraction = div.optimized_out_fraction.clone();
+        }
         for raw in &rc.details {
             let trimmed = raw.trim();
             if trimmed.starts_with("DEADLOCK:") || trimmed.starts_with("cycle #") {
@@ -1777,6 +1827,9 @@ pub fn build_agent_digest_json(lb: &Logbook) -> AgentDigestJson {
                 mpi_state.mpi_errors.push(trimmed.to_string());
             } else if trimmed.contains(": blocked in ") {
                 mpi_state.blocked_calls.push(short_paths(trimmed));
+            }
+            if has_structured_div {
+                continue;
             }
 
             if let Some(rest) = trimmed.strip_prefix("Optimized-out locals") {
@@ -2056,6 +2109,7 @@ mod tests {
                 "=== Call-Stack Divergence in `main` ===".into(),
             ],
             stack_tree: String::new(),
+            divergence: None,
         };
         let cap = RaiseCapture {
             rank_set: RankSet::from_iter(0..2),
@@ -2267,6 +2321,7 @@ mod tests {
                     "    g_levels: [0-2]=3 [3]=2".into(),
                 ],
                 stack_tree: "[#0] main (solver.c:10) — 4 rank(s) [0-3]\n".into(),
+                divergence: None,
             }),
         );
         let lb = rec.finish();
@@ -2310,6 +2365,7 @@ mod tests {
                     "ranks [0] exited abnormally ([0] status 1) without a fault signal".into(),
                 ],
                 stack_tree: String::new(),
+                divergence: None,
             }),
         );
         let lb2 = rec2.finish();
@@ -2357,5 +2413,64 @@ mod tests {
         );
         let json_str = serde_json::to_string(&lb).unwrap();
         assert!(json_str.contains("4201.pbs-server"));
+    }
+
+    #[test]
+    fn wi100_digest_uses_structured_divergence_without_scraping_text() {
+        use crate::command_engine::{
+            WhyDivergedReport, WhyDivergedVarBucket, WhyDivergedVarEntry,
+        };
+        let rec = LogbookRecorder::new("offline", vec!["mpirun".into(), "./app".into()]);
+        rec.set_outcome(
+            "suspected_deadlock",
+            "hang",
+            Some(RootCause {
+                kind: "deadlock".into(),
+                summary: "hang".into(),
+                ranks: "[0-3]".into(),
+                signal: None,
+                location: Some("step (s.c:10)".into()),
+                // Intentionally omit markdown variable lines to prove structured fields are used.
+                details: vec!["DEADLOCK: cycle 0 -> 1 -> 0".into()],
+                stack_tree: String::new(),
+                divergence: Some(WhyDivergedReport {
+                    primary_location: Some("step (s.c) — 4 ranks [0-3]".into()),
+                    sites: vec!["[0-2] (3 rank(s)) at line 10: `MPI_Barrier`".into()],
+                    divergence_points: Vec::new(),
+                    divergent_vars: vec![WhyDivergedVarEntry {
+                        scope: "step".into(),
+                        name: "flag".into(),
+                        values: vec![
+                            WhyDivergedVarBucket {
+                                ranks: "[0-2]".into(),
+                                value: "1".into(),
+                            },
+                            WhyDivergedVarBucket {
+                                ranks: "[3]".into(),
+                                value: "0".into(),
+                            },
+                        ],
+                    }],
+                    divergent_globals: vec![WhyDivergedVarEntry {
+                        scope: "global".into(),
+                        name: "g_n".into(),
+                        values: vec![WhyDivergedVarBucket {
+                            ranks: "[0-3]".into(),
+                            value: "8".into(),
+                        }],
+                    }],
+                    optimized_out_fraction: Some("1/5".into()),
+                    text: String::new(),
+                }),
+            }),
+        );
+        let dj = build_agent_digest_json(&rec.finish());
+        assert_eq!(dj.divergent_vars.len(), 1);
+        assert_eq!(dj.divergent_vars[0].name, "flag");
+        assert_eq!(dj.divergent_globals.len(), 1);
+        assert_eq!(dj.divergent_globals[0].name, "g_n");
+        assert_eq!(dj.optimized_out_fraction.as_deref(), Some("1/5"));
+        assert!(dj.sites.iter().any(|s| s.contains("MPI_Barrier")));
+        assert_eq!(dj.mpi_state.deadlock_cycles.len(), 1);
     }
 }

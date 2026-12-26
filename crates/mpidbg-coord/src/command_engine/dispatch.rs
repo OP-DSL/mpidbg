@@ -1125,11 +1125,17 @@ impl CommandEngine {
                 let buckets = sess.select_frame(&target, selector).await;
                 Ok(CommandOutcome::Output(format_frame_buckets(buckets)))
             }
-            DebugCommand::WhyDiverged => {
+            DebugCommand::WhyDiverged { json } => {
                 let sess = self.require_session()?;
                 let target = self.resolve_target(sess, scoped.scope_pset.as_deref())?;
-                let out =
-                    analyze_why_diverged(sess, &target, self.last_stack_tree.as_ref()).await?;
+                let report =
+                    analyze_why_diverged_structured(sess, &target, self.last_stack_tree.as_ref())
+                        .await?;
+                let out = if json {
+                    serde_json::to_string(&report)?
+                } else {
+                    report.text
+                };
                 Ok(CommandOutcome::Output(out))
             }
             DebugCommand::Provenance => {

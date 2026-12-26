@@ -112,17 +112,138 @@ pub fn select_tree_representatives(
     }
 }
 
-/// Automated rank call-stack and variable divergence analysis (`why-diverged`, `WI-032`).
-pub async fn analyze_why_diverged(
+/// One branch of a [`DivergencePointJson`] inside [`WhyDivergedReport`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DivergenceBranchJson {
+    pub ranks: String,
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_line: Option<u32>,
+    pub func: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_summary: Option<String>,
+}
+
+/// One call-stack divergence point inside [`WhyDivergedReport`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DivergencePointJson {
+    pub func: String,
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fullname: Option<String>,
+    pub ranks: String,
+    pub rank_count: u32,
+    pub is_user_frame: bool,
+    pub branches: Vec<DivergenceBranchJson>,
+}
+
+/// One rank-grouped value bucket inside [`WhyDivergedVarEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WhyDivergedVarBucket {
+    pub ranks: String,
+    pub value: String,
+}
+
+/// One divergent local or global variable inside [`WhyDivergedReport`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WhyDivergedVarEntry {
+    pub scope: String,
+    pub name: String,
+    pub values: Vec<WhyDivergedVarBucket>,
+}
+
+/// Structured divergence report returned by `why-diverged --json` and embedded in [`crate::offline::RootCause`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WhyDivergedReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_location: Option<String>,
+    #[serde(default)]
+    pub sites: Vec<String>,
+    #[serde(default)]
+    pub divergence_points: Vec<DivergencePointJson>,
+    #[serde(default)]
+    pub divergent_vars: Vec<WhyDivergedVarEntry>,
+    #[serde(default)]
+    pub divergent_globals: Vec<WhyDivergedVarEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimized_out_fraction: Option<String>,
+    pub text: String,
+}
+
+fn collect_var_entries(
+    target: &mut Vec<WhyDivergedVarEntry>,
+    scope: &str,
+    divergent: &[CollapsedVar],
+) {
+    for cv in divergent {
+        if cv.buckets.iter().all(|(_, v)| is_address_value(v)) {
+            continue;
+        }
+        let values = cv
+            .buckets
+            .iter()
+            .map(|(rs, val)| WhyDivergedVarBucket {
+                ranks: format_rank_ranges(rs),
+                value: val.clone(),
+            })
+            .collect();
+        target.push(WhyDivergedVarEntry {
+            scope: scope.to_string(),
+            name: cv.name.clone(),
+            values,
+        });
+    }
+}
+
+fn collect_global_entries(vars: &[CollapsedVar], max_lines: usize) -> Vec<WhyDivergedVarEntry> {
+    let is_rank_id = |cv: &CollapsedVar| {
+        cv.buckets.iter().all(|(rs, v)| {
+            rs.len() == 1 && v.trim().parse::<u64>().ok() == rs.iter().next().map(u64::from)
+        })
+    };
+    let mut div: Vec<&CollapsedVar> = vars
+        .iter()
+        .filter(|cv| cv.buckets.len() > 1 && !is_rank_id(cv))
+        .collect();
+    div.sort_by(|a, b| {
+        a.buckets
+            .len()
+            .cmp(&b.buckets.len())
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    div.into_iter()
+        .take(max_lines)
+        .map(|cv| WhyDivergedVarEntry {
+            scope: "global".into(),
+            name: cv.name.clone(),
+            values: cv
+                .buckets
+                .iter()
+                .take(if cv.buckets.len() > 4 { 3 } else { 4 })
+                .map(|(rs, v)| WhyDivergedVarBucket {
+                    ranks: format_rank_ranges(rs),
+                    value: v.clone(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+/// Automated rank call-stack and variable divergence analysis returning both structured JSON data
+/// and formatted text (`why-diverged`, `WI-032`, `WI-100`).
+pub async fn analyze_why_diverged_structured(
     sess: &SessionController,
     target: &RankSet,
     cached_tree: Option<&ParallelStackTree>,
-) -> Result<String> {
+) -> Result<WhyDivergedReport> {
     use mpidbg_protocol::FrameSelector;
 
     let live = target.difference(&sess.exited_ranks());
     if live.is_empty() {
-        return Ok("No live ranks in scope to analyze for divergence.".into());
+        return Ok(WhyDivergedReport {
+            text: "No live ranks in scope to analyze for divergence.".into(),
+            ..Default::default()
+        });
     }
     let rep_limit = rep_threshold();
     // Faulting ranks are always inspected, but a mass fault (a memory-threshold stop marks every rank of the node
@@ -154,6 +275,7 @@ pub async fn analyze_why_diverged(
     };
 
     let mut out = Vec::new();
+    let mut report = WhyDivergedReport::default();
     let mut reported_vars = false;
     let mut mutated_frame_ranks = RankSet::empty();
 
@@ -163,14 +285,22 @@ pub async fn analyze_why_diverged(
             continue;
         }
         let loc_str = dp.file.as_deref().unwrap_or("unknown");
+        let scoped_range = format_rank_ranges(&scoped_ranks);
+        if report.primary_location.is_none() {
+            report.primary_location = Some(format!(
+                "{} ({loc_str}) — {} ranks {scoped_range}",
+                dp.func,
+                scoped_ranks.len()
+            ));
+        }
         out.push(format!(
-            "=== Call-Stack Divergence in `{}` ({loc_str}) — {} ranks {} ===",
+            "=== Call-Stack Divergence in `{}` ({loc_str}) — {} ranks {scoped_range} ===",
             dp.func,
             scoped_ranks.len(),
-            format_rank_ranges(&scoped_ranks)
         ));
 
         let mut line_highlights: BTreeMap<u32, String> = BTreeMap::new();
+        let mut branch_json = Vec::new();
         for b in &dp.branches {
             let br_ranks = &b.ranks & &live;
             if br_ranks.is_empty() {
@@ -192,12 +322,33 @@ pub async fn analyze_why_diverged(
             } else {
                 String::new()
             };
-            out.push(format!(
-                "  ├─► {r_str} ({} rank(s)){call_ln}: `{}`{leaf_suffix}",
+            let site_desc = format!(
+                "{r_str} ({} rank(s)){call_ln}: `{}`{leaf_suffix}",
                 br_ranks.len(),
                 b.func
-            ));
+            );
+            if !report.sites.contains(&site_desc) {
+                report.sites.push(site_desc.clone());
+            }
+            out.push(format!("  ├─► {site_desc}"));
+            branch_json.push(DivergenceBranchJson {
+                ranks: r_str,
+                count: br_ranks.len(),
+                caller_line: b.caller_line,
+                func: b.func.clone(),
+                leaf_summary: (!b.leaf_summary.is_empty() && b.leaf_summary != b.func)
+                    .then(|| b.leaf_summary.clone()),
+            });
         }
+        report.divergence_points.push(DivergencePointJson {
+            func: dp.func.clone(),
+            file: loc_str.to_string(),
+            fullname: dp.fullname.clone(),
+            ranks: scoped_range,
+            rank_count: scoped_ranks.len(),
+            is_user_frame: dp.is_user_frame,
+            branches: branch_json,
+        });
 
         // Select the common caller frame across ranks in `inspect_ranks` so local variables in
         // `dp.func` can be compared directly even when branches have different call-stack depths.
@@ -232,6 +383,7 @@ pub async fn analyze_why_diverged(
             reported_vars = true;
             out.push(format!("  Divergent Variables in `{}`:", dp.func));
             push_divergent_vars(&mut out, &divergent);
+            collect_var_entries(&mut report.divergent_vars, &dp.func, &divergent);
         }
         if !uniform.is_empty() {
             let summary: Vec<String> = uniform
@@ -256,6 +408,9 @@ pub async fn analyze_why_diverged(
             ));
         }
         if opt_out > 0 && total_vars > 0 {
+            if report.optimized_out_fraction.is_none() {
+                report.optimized_out_fraction = Some(format!("{opt_out}/{total_vars}"));
+            }
             out.push(format!(
                 "  Optimized-out locals in `{}`: {opt_out}/{total_vars}",
                 dp.func
@@ -315,12 +470,20 @@ pub async fn analyze_why_diverged(
                     live.len()
                 ));
             }
-            out.push(format_frame_buckets(leaf_buckets));
+            let frame_summary = format_frame_buckets(leaf_buckets);
+            if report.primary_location.is_none() {
+                report.primary_location = frame_summary
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().to_string());
+            }
+            out.push(frame_summary);
         }
 
         if !leaf_divergent.is_empty() && !reported_vars {
             out.push("  Divergent Variables in Innermost User Frame(s):".into());
             push_divergent_vars(&mut out, &leaf_divergent);
+            collect_var_entries(&mut report.divergent_vars, "innermost_user", &leaf_divergent);
         } else if out.len() <= 2 && leaf_divergent.is_empty() {
             out.push(
                 "  All local variables in the innermost user frame are identical across ranks."
@@ -334,6 +497,9 @@ pub async fn analyze_why_diverged(
             ));
         }
         if leaf_opt_out > 0 && leaf_total_vars > 0 {
+            if report.optimized_out_fraction.is_none() {
+                report.optimized_out_fraction = Some(format!("{leaf_opt_out}/{leaf_total_vars}"));
+            }
             out.push(format!(
                 "  Optimized-out locals: {leaf_opt_out}/{leaf_total_vars}"
             ));
@@ -353,9 +519,22 @@ pub async fn analyze_why_diverged(
     if live.len() >= 2 && std::env::var_os("MPIDBG_NO_GLOBALS").is_none() {
         let globals = fetch_collapsed_globals(sess, &live).await;
         out.extend(format_divergent_globals(&globals, 10));
+        report.divergent_globals = collect_global_entries(&globals, 10);
     }
 
-    Ok(out.join("\n"))
+    report.text = out.join("\n");
+    Ok(report)
+}
+
+/// Automated rank call-stack and variable divergence analysis (`why-diverged`, `WI-032`).
+pub async fn analyze_why_diverged(
+    sess: &SessionController,
+    target: &RankSet,
+    cached_tree: Option<&ParallelStackTree>,
+) -> Result<String> {
+    Ok(analyze_why_diverged_structured(sess, target, cached_tree)
+        .await?
+        .text)
 }
 
 /// Side-by-side frame and local variable comparison between two process sets (`diff-ranks`, `WI-032`).

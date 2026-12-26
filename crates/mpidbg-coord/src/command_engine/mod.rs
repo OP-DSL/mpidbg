@@ -660,8 +660,16 @@ mod tests {
         );
         assert_eq!(
             parse_debug_command("why-diverged").unwrap().unwrap().cmd,
-            DebugCommand::WhyDiverged
+            DebugCommand::WhyDiverged { json: false }
         );
+        assert_eq!(
+            parse_debug_command("why-diverged --json")
+                .unwrap()
+                .unwrap()
+                .cmd,
+            DebugCommand::WhyDiverged { json: true }
+        );
+        assert!(parse_debug_command("why-diverged --bogus").is_err());
         assert_eq!(
             parse_debug_command("provenance").unwrap().unwrap().cmd,
             DebugCommand::Provenance
