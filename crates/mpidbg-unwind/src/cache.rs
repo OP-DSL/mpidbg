@@ -112,6 +112,35 @@ impl X86_64UnwindRegs {
     }
 }
 
+/// AArch64 register state `[x0..=x30, sp]` indexed by DWARF register numbers `0..=31`, plus `pc`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Aarch64UnwindRegs {
+    pub regs: [Option<u64>; 32],
+    pub pc: Option<u64>,
+}
+
+impl Aarch64UnwindRegs {
+    pub const X29: usize = 29;
+    pub const X30: usize = 30;
+    pub const SP: usize = 31;
+
+    pub fn pc(&self) -> Option<u64> {
+        self.pc
+    }
+
+    pub fn sp(&self) -> Option<u64> {
+        self.regs[Self::SP]
+    }
+
+    pub fn fp(&self) -> Option<u64> {
+        self.regs[Self::X29]
+    }
+
+    pub fn lr(&self) -> Option<u64> {
+        self.regs[Self::X30]
+    }
+}
+
 impl CachedElfModule {
     pub fn load(path: &Path) -> Result<Self> {
         let raw_bytes =
@@ -150,7 +179,11 @@ impl CachedElfModule {
                 continue;
             }
             if let Ok(name) = sym.name() {
-                if !name.is_empty() && !name.starts_with(".annobin") && !name.starts_with(".L") {
+                if !name.is_empty()
+                    && !name.starts_with(".annobin")
+                    && !name.starts_with(".L")
+                    && !is_aarch64_mapping_symbol(name)
+                {
                     symbols.push(SymEntry {
                         start_svma: sym.address(),
                         size: sym.size(),
@@ -221,7 +254,13 @@ impl CachedElfModule {
         // 4. Load `.eh_frame` + `.eh_frame_hdr` binary-search table (present even in stripped `.so`s!)
         let eh_frame = if let Some(eh_sec) = obj.section_by_name(".eh_frame") {
             if let Ok(cow) = eh_sec.uncompressed_data() {
-                let slice: Arc<[u8]> = Arc::from(cow.as_ref());
+                let slice: Arc<[u8]> = if is_aarch64 {
+                    let mut buf = cow.into_owned();
+                    sanitize_aarch64_eh_frame_pac_ops(&mut buf, endian, addr_size);
+                    Arc::from(buf)
+                } else {
+                    Arc::from(cow.as_ref())
+                };
                 let mut eh = EhFrame::from(EndianArcSlice::new(slice, endian));
                 eh.set_address_size(addr_size);
                 let mut bases = BaseAddresses::default().set_eh_frame(eh_sec.address());
@@ -626,10 +665,386 @@ impl CachedElfModule {
         }
         Some(next)
     }
+
+    /// Steps one AArch64 stack frame upward using `.eh_frame` CFI rules.
+    /// `read_u64` reads an 8-byte word from the target process's virtual address space.
+    pub fn step_eh_frame_aarch64<F>(
+        &self,
+        svma: u64,
+        cur: &Aarch64UnwindRegs,
+        pac_insn_mask: u64,
+        mut read_u64: F,
+    ) -> Option<Aarch64UnwindRegs>
+    where
+        F: FnMut(u64) -> Option<u64>,
+    {
+        let (eh, parsed_hdr, bases) = self.eh_frame.as_ref()?;
+        let fde = if let Some(table) = parsed_hdr.as_ref().and_then(|h| h.table()) {
+            table
+                .fde_for_address(eh, bases, svma, EhFrame::cie_from_offset)
+                .or_else(|_| eh.fde_for_address(bases, svma, EhFrame::cie_from_offset))
+                .ok()?
+        } else {
+            eh.fde_for_address(bases, svma, EhFrame::cie_from_offset)
+                .ok()?
+        };
+        let ra_reg = fde.cie().return_address_register();
+        let mut uctx = UnwindContext::new();
+        let row = fde
+            .unwind_info_for_address(eh, bases, &mut uctx, svma)
+            .ok()?;
+
+        let cfa: u64 = match row.cfa() {
+            CfaRule::RegisterAndOffset { register, offset } => {
+                let base = cur.regs.get(register.0 as usize).copied().flatten()?;
+                (base as i64).wrapping_add(*offset) as u64
+            }
+            CfaRule::Expression(expr) => {
+                if let Some(val) =
+                    eval_dwarf_expr_aarch64(eh, *expr, self.addr_size, cur, None, &mut read_u64)
+                {
+                    val
+                } else {
+                    return step_frame_pointer_aarch64(cur, pac_insn_mask, &mut read_u64);
+                }
+            }
+        };
+        if cfa == 0 {
+            return None;
+        }
+
+        let mut next =
+            eval_row_registers_aarch64(eh, row, ra_reg, cfa, self.addr_size, cur, &mut read_u64)?;
+
+        let next_pc = strip_pac_aarch64(next.pc()?, pac_insn_mask);
+        if !is_canonical_user_addr_aarch64(next_pc) || !next_pc.is_multiple_of(4) {
+            return None;
+        }
+        // Guard against non-monotonic stack loops when PC & SP both fail to advance.
+        if Some(next_pc) == cur.pc() && next.sp() == cur.sp() {
+            return None;
+        }
+        next.pc = Some(next_pc);
+        Some(next)
+    }
 }
 
 fn is_canonical_user_addr(addr: u64) -> bool {
     (0x1000..=0x0000_7fff_ffff_ffff).contains(&addr)
+}
+
+/// Strips ARMv8.3 Pointer Authentication (PAC) tag bits from a user-space instruction address
+/// (bit 55 == 0) using the kernel-reported `NT_ARM_PAC_MASK.insn_mask`. No-op when `pac_insn_mask == 0`.
+pub(crate) fn strip_pac_aarch64(addr: u64, pac_insn_mask: u64) -> u64 {
+    if pac_insn_mask != 0 && (addr & (1u64 << 55)) == 0 {
+        addr & !pac_insn_mask
+    } else {
+        addr
+    }
+}
+
+/// Linux AArch64 48-bit user virtual address range (`libc`, `ld.so`, and stacks map around `0xffff_xxxx_xxxx`).
+pub(crate) fn is_canonical_user_addr_aarch64(addr: u64) -> bool {
+    (0x1000..=0x000f_ffff_ffff_ffff).contains(&addr)
+}
+
+/// Filters ARM/AArch64 ELF mapping symbols (`$x`, `$d`, `$t`, `$a` and `$x.N`, ...) so they
+/// never shadow real function symbols during address lookup.
+fn is_aarch64_mapping_symbol(name: &str) -> bool {
+    matches!(name, "$x" | "$d" | "$t" | "$a")
+        || name.starts_with("$x.")
+        || name.starts_with("$d.")
+        || name.starts_with("$t.")
+        || name.starts_with("$a.")
+}
+
+/// Replaces AArch64 PAC CFI opcodes `DW_CFA_AARCH64_negate_ra_state` (`0x2d`) and
+/// `DW_CFA_AARCH64_negate_ra_state_with_pc` (`0x2c`) with `DW_CFA_nop` (`0x00`) strictly inside
+/// `.eh_frame` CIE/FDE instruction streams so `gimli` 0.34.1 evaluates PAC-hardened AArch64 FDEs
+/// without `UnknownCallFrameInstruction(DwCfa(45))`. All byte offsets are preserved verbatim.
+pub(crate) fn sanitize_aarch64_eh_frame_pac_ops(
+    bytes: &mut [u8],
+    endian: RunTimeEndian,
+    addr_size: u8,
+) {
+    #[derive(Clone, Copy)]
+    struct CieMeta {
+        has_z: bool,
+        fde_ptr_enc: u8,
+    }
+
+    let read_u32 = |b: &[u8], off: usize| -> Option<u32> {
+        let arr: [u8; 4] = b.get(off..off + 4)?.try_into().ok()?;
+        Some(match endian {
+            RunTimeEndian::Little => u32::from_le_bytes(arr),
+            RunTimeEndian::Big => u32::from_be_bytes(arr),
+        })
+    };
+    let read_u64 = |b: &[u8], off: usize| -> Option<u64> {
+        let arr: [u8; 8] = b.get(off..off + 8)?.try_into().ok()?;
+        Some(match endian {
+            RunTimeEndian::Little => u64::from_le_bytes(arr),
+            RunTimeEndian::Big => u64::from_be_bytes(arr),
+        })
+    };
+
+    let mut cies: HashMap<usize, CieMeta> = HashMap::new();
+    let mut off = 0usize;
+    while off + 4 <= bytes.len() {
+        let record_start = off;
+        let Some(len32) = read_u32(bytes, off) else {
+            break;
+        };
+        if len32 == 0 {
+            break;
+        }
+        let (body_start, record_end) = if len32 == u32::MAX {
+            let Some(len64) = read_u64(bytes, off + 4) else {
+                break;
+            };
+            let bs = off + 12;
+            let Some(re) = (len64 as usize).checked_add(bs) else {
+                break;
+            };
+            (bs, re)
+        } else {
+            let bs = off + 4;
+            let Some(re) = (len32 as usize).checked_add(bs) else {
+                break;
+            };
+            (bs, re)
+        };
+        if record_end > bytes.len() || body_start + 4 > record_end {
+            break;
+        }
+        let Some(cie_id) = read_u32(bytes, body_start) else {
+            break;
+        };
+        let mut cur = body_start + 4;
+
+        if cie_id == 0 {
+            // CIE record.
+            let Some(&version) = bytes.get(cur) else {
+                break;
+            };
+            cur += 1;
+            let aug_start = cur;
+            let Some(nul_rel) = bytes[cur..record_end].iter().position(|&b| b == 0) else {
+                off = record_end;
+                continue;
+            };
+            let aug_end = cur + nul_rel;
+            cur = aug_end + 1;
+            if version >= 4 {
+                cur = cur.saturating_add(2); // address_size + segment_selector_size
+            }
+            let Some(c1) = skip_uleb128(&bytes[..record_end], cur) else {
+                off = record_end;
+                continue;
+            };
+            let Some(c2) = skip_uleb128(&bytes[..record_end], c1) else {
+                // data_alignment_factor is SLEB128 (same continuation-bit framing as ULEB128).
+                off = record_end;
+                continue;
+            };
+            cur = if version == 1 {
+                c2.saturating_add(1)
+            } else if let Some(c3) = skip_uleb128(&bytes[..record_end], c2) {
+                c3
+            } else {
+                off = record_end;
+                continue;
+            };
+
+            let mut meta = CieMeta {
+                has_z: false,
+                fde_ptr_enc: 0x00, // DW_EH_PE_absptr
+            };
+            if aug_start < aug_end && bytes[aug_start] == b'z' {
+                meta.has_z = true;
+                if let Some((aug_len, after_len)) = read_uleb128(&bytes[..record_end], cur) {
+                    let aug_data_end = after_len.saturating_add(aug_len as usize).min(record_end);
+                    let mut p = after_len;
+                    for ch_idx in (aug_start + 1)..aug_end {
+                        match bytes[ch_idx] {
+                            b'L' => p = p.saturating_add(1),
+                            b'P' => {
+                                let Some(&enc) = bytes.get(p) else {
+                                    break;
+                                };
+                                p = skip_encoded_ptr(&bytes[..aug_data_end], p + 1, enc, addr_size)
+                                    .unwrap_or(aug_data_end);
+                            }
+                            b'R' => {
+                                if let Some(&enc) = bytes.get(p) {
+                                    meta.fde_ptr_enc = enc;
+                                }
+                                p = p.saturating_add(1);
+                            }
+                            b'S' | b'B' | b'G' => {}
+                            _ => {}
+                        }
+                    }
+                    cur = aug_data_end;
+                } else {
+                    off = record_end;
+                    continue;
+                }
+            }
+            cies.insert(record_start, meta);
+            if cur < record_end {
+                sanitize_cfi_instructions(&mut bytes[cur..record_end], addr_size);
+            }
+        } else {
+            // FDE record: `cie_id` is the backward byte offset from `body_start` to its CIE.
+            let Some(cie_start) = body_start.checked_sub(cie_id as usize) else {
+                off = record_end;
+                continue;
+            };
+            let Some(&meta) = cies.get(&cie_start) else {
+                off = record_end;
+                continue;
+            };
+            let Some(after_loc) =
+                skip_encoded_ptr(&bytes[..record_end], cur, meta.fde_ptr_enc, addr_size)
+            else {
+                off = record_end;
+                continue;
+            };
+            let Some(after_range) = skip_encoded_ptr(
+                &bytes[..record_end],
+                after_loc,
+                meta.fde_ptr_enc & 0x0f,
+                addr_size,
+            ) else {
+                off = record_end;
+                continue;
+            };
+            cur = after_range;
+            if meta.has_z {
+                let Some((aug_len, after_len)) = read_uleb128(&bytes[..record_end], cur) else {
+                    off = record_end;
+                    continue;
+                };
+                let Some(next) = after_len.checked_add(aug_len as usize) else {
+                    off = record_end;
+                    continue;
+                };
+                cur = next.min(record_end);
+            }
+            if cur < record_end {
+                sanitize_cfi_instructions(&mut bytes[cur..record_end], addr_size);
+            }
+        }
+        off = record_end;
+    }
+}
+
+fn read_uleb128(bytes: &[u8], mut off: usize) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let &b = bytes.get(off)?;
+        off += 1;
+        if shift < 64 {
+            val |= ((b & 0x7f) as u64) << shift;
+        }
+        if (b & 0x80) == 0 {
+            return Some((val, off));
+        }
+        shift = shift.saturating_add(7);
+        if shift > 70 {
+            return None;
+        }
+    }
+}
+
+fn skip_uleb128(bytes: &[u8], off: usize) -> Option<usize> {
+    read_uleb128(bytes, off).map(|(_, next)| next)
+}
+
+fn skip_encoded_ptr(bytes: &[u8], off: usize, enc: u8, addr_size: u8) -> Option<usize> {
+    if enc == 0xff {
+        return Some(off);
+    }
+    let next = match enc & 0x0f {
+        0x00 => off.checked_add(addr_size as usize)?,
+        0x01 | 0x09 => skip_uleb128(bytes, off)?,
+        0x02 | 0x0a => off.checked_add(2)?,
+        0x03 | 0x0b => off.checked_add(4)?,
+        0x04 | 0x0c => off.checked_add(8)?,
+        _ => return None,
+    };
+    (next <= bytes.len()).then_some(next)
+}
+
+fn sanitize_cfi_instructions(insns: &mut [u8], addr_size: u8) {
+    let mut i = 0usize;
+    while i < insns.len() {
+        let op = insns[i];
+        let hi = op >> 6;
+        i += 1;
+        match hi {
+            1 | 3 => {
+                // DW_CFA_advance_loc (1) / DW_CFA_restore (3): 0 operand bytes.
+            }
+            2 => {
+                // DW_CFA_offset (2): 1 ULEB128 operand.
+                let Some(next) = skip_uleb128(insns, i) else {
+                    break;
+                };
+                i = next;
+            }
+            _ => match op {
+                0x00 | 0x0a | 0x0b => {}
+                0x2c | 0x2d => {
+                    // Replace DW_CFA_AARCH64_negate_ra_state[_with_pc] with DW_CFA_nop.
+                    insns[i - 1] = 0x00;
+                }
+                0x01 => i = i.saturating_add(addr_size as usize),
+                0x02 => i = i.saturating_add(1),
+                0x03 => i = i.saturating_add(2),
+                0x04 => i = i.saturating_add(4),
+                0x06 | 0x07 | 0x08 | 0x0d | 0x0e | 0x13 | 0x2e => {
+                    let Some(next) = skip_uleb128(insns, i) else {
+                        break;
+                    };
+                    i = next;
+                }
+                0x05 | 0x09 | 0x0c | 0x11 | 0x12 | 0x14 | 0x15 | 0x2f => {
+                    let Some(n1) = skip_uleb128(insns, i) else {
+                        break;
+                    };
+                    let Some(n2) = skip_uleb128(insns, n1) else {
+                        break;
+                    };
+                    i = n2;
+                }
+                0x0f => {
+                    let Some((len, after)) = read_uleb128(insns, i) else {
+                        break;
+                    };
+                    let Some(next) = after.checked_add(len as usize) else {
+                        break;
+                    };
+                    i = next;
+                }
+                0x10 | 0x16 => {
+                    let Some(n1) = skip_uleb128(insns, i) else {
+                        break;
+                    };
+                    let Some((len, after)) = read_uleb128(insns, n1) else {
+                        break;
+                    };
+                    let Some(next) = after.checked_add(len as usize) else {
+                        break;
+                    };
+                    i = next;
+                }
+                _ => break,
+            },
+        }
+    }
 }
 
 fn eval_row_registers_x86_64<F>(
@@ -766,6 +1181,204 @@ where
     next.regs[X86_64UnwindRegs::RBP] = Some(saved_rbp);
     next.regs[X86_64UnwindRegs::RSP] = Some(rbp.wrapping_add(16));
     next.regs[X86_64UnwindRegs::RIP] = Some(ret_rip);
+    Some(next)
+}
+
+fn eval_row_registers_aarch64<F>(
+    eh: &EhFrame<GimliSlice>,
+    row: &UnwindTableRow<usize>,
+    ra_reg: Register,
+    cfa: u64,
+    addr_size: u8,
+    cur: &Aarch64UnwindRegs,
+    read_u64: &mut F,
+) -> Option<Aarch64UnwindRegs>
+where
+    F: FnMut(u64) -> Option<u64>,
+{
+    let mut next = Aarch64UnwindRegs::default();
+    // Default caller SP on AArch64 is the CFA.
+    next.regs[Aarch64UnwindRegs::SP] = Some(cfa);
+
+    for reg_idx in 0..=31u16 {
+        let idx = reg_idx as usize;
+        if idx == Aarch64UnwindRegs::SP {
+            if let Some(rule) = row.register(Register(reg_idx)) {
+                match rule {
+                    RegisterRule::Undefined => next.regs[idx] = None,
+                    RegisterRule::SameValue => next.regs[idx] = cur.regs[idx],
+                    RegisterRule::Offset(off) => {
+                        let addr = (cfa as i64).wrapping_add(off) as u64;
+                        next.regs[idx] = read_u64(addr);
+                    }
+                    RegisterRule::ValOffset(off) => {
+                        next.regs[idx] = Some((cfa as i64).wrapping_add(off) as u64);
+                    }
+                    RegisterRule::Register(other) => {
+                        next.regs[idx] = cur.regs.get(other.0 as usize).copied().flatten();
+                    }
+                    RegisterRule::Expression(expr) => {
+                        let addr =
+                            eval_dwarf_expr_aarch64(eh, expr, addr_size, cur, Some(cfa), read_u64)?;
+                        next.regs[idx] = read_u64(addr);
+                    }
+                    RegisterRule::ValExpression(expr) => {
+                        next.regs[idx] =
+                            eval_dwarf_expr_aarch64(eh, expr, addr_size, cur, Some(cfa), read_u64);
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        match row.register(Register(reg_idx)) {
+            None => {
+                // AAPCS64 callee-saved GPRs `x19..=x29` preserve value when no explicit rule exists.
+                if (19..=29).contains(&idx) {
+                    next.regs[idx] = cur.regs[idx];
+                }
+            }
+            Some(RegisterRule::Undefined) => {
+                next.regs[idx] = None;
+            }
+            Some(RegisterRule::SameValue) => {
+                next.regs[idx] = cur.regs[idx];
+            }
+            Some(RegisterRule::Offset(off)) => {
+                let addr = (cfa as i64).wrapping_add(off) as u64;
+                next.regs[idx] = read_u64(addr);
+            }
+            Some(RegisterRule::ValOffset(off)) => {
+                next.regs[idx] = Some((cfa as i64).wrapping_add(off) as u64);
+            }
+            Some(RegisterRule::Register(other)) => {
+                next.regs[idx] = cur.regs.get(other.0 as usize).copied().flatten();
+            }
+            Some(RegisterRule::Expression(expr)) => {
+                let addr = eval_dwarf_expr_aarch64(eh, expr, addr_size, cur, Some(cfa), read_u64)?;
+                next.regs[idx] = read_u64(addr);
+            }
+            Some(RegisterRule::ValExpression(expr)) => {
+                next.regs[idx] =
+                    eval_dwarf_expr_aarch64(eh, expr, addr_size, cur, Some(cfa), read_u64);
+            }
+            _ => {}
+        }
+    }
+
+    // Recover caller PC from the FDE's `return_address_register` (typically `x30` / LR).
+    let next_pc = match row.register(ra_reg) {
+        Some(RegisterRule::Undefined) => None,
+        None | Some(RegisterRule::SameValue) => {
+            let lr = cur.regs.get(ra_reg.0 as usize).copied().flatten();
+            // Clear the consumed return-address register so a stale LR cannot loop in a caller frame.
+            if let Some(slot) = next.regs.get_mut(ra_reg.0 as usize) {
+                *slot = None;
+            }
+            lr
+        }
+        Some(RegisterRule::Offset(off)) => {
+            let addr = (cfa as i64).wrapping_add(off) as u64;
+            read_u64(addr)
+        }
+        Some(RegisterRule::ValOffset(off)) => Some((cfa as i64).wrapping_add(off) as u64),
+        Some(RegisterRule::Register(other)) => cur.regs.get(other.0 as usize).copied().flatten(),
+        Some(RegisterRule::Expression(expr)) => {
+            let addr = eval_dwarf_expr_aarch64(eh, expr, addr_size, cur, Some(cfa), read_u64)?;
+            read_u64(addr)
+        }
+        Some(RegisterRule::ValExpression(expr)) => {
+            eval_dwarf_expr_aarch64(eh, expr, addr_size, cur, Some(cfa), read_u64)
+        }
+        _ => None,
+    };
+    next.pc = next_pc;
+    Some(next)
+}
+
+/// Evaluates DWARF `.eh_frame` expressions for AArch64.
+fn eval_dwarf_expr_aarch64<F>(
+    eh: &EhFrame<GimliSlice>,
+    expr: gimli::UnwindExpression<usize>,
+    addr_size: u8,
+    cur: &Aarch64UnwindRegs,
+    initial_cfa: Option<u64>,
+    read_u64: &mut F,
+) -> Option<u64>
+where
+    F: FnMut(u64) -> Option<u64>,
+{
+    let dwarf_expr = expr.get(eh).ok()?;
+    let encoding = Encoding {
+        address_size: addr_size,
+        format: Format::Dwarf32,
+        version: 4,
+    };
+    let mut eval = dwarf_expr.evaluation(encoding);
+    if let Some(cfa) = initial_cfa {
+        eval.set_initial_value(cfa);
+    }
+    let mut state = eval.evaluate().ok()?;
+    loop {
+        match state {
+            EvaluationResult::Complete => {
+                let pieces = eval.result();
+                let piece = pieces.first()?;
+                return match piece.location {
+                    gimli::Location::Address { address } => Some(address),
+                    gimli::Location::Value { value } => value.to_u64(u64::MAX).ok(),
+                    _ => None,
+                };
+            }
+            EvaluationResult::RequiresRegister { register, .. } => {
+                let v = cur.regs.get(register.0 as usize).copied().flatten()?;
+                state = eval.resume_with_register(Value::Generic(v)).ok()?;
+            }
+            EvaluationResult::RequiresMemory { address, .. } => {
+                let v = read_u64(address)?;
+                state = eval.resume_with_memory(Value::Generic(v)).ok()?;
+            }
+            EvaluationResult::RequiresFrameBase => {
+                state = eval.resume_with_frame_base(initial_cfa?).ok()?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Frame-pointer (`x29`/`x30`) fallback for JIT / vDSO / frameless-CFI frames on AArch64.
+pub fn step_frame_pointer_aarch64<F>(
+    cur: &Aarch64UnwindRegs,
+    pac_insn_mask: u64,
+    mut read_u64: F,
+) -> Option<Aarch64UnwindRegs>
+where
+    F: FnMut(u64) -> Option<u64>,
+{
+    let fp = cur.fp()?;
+    if fp == 0 || !fp.is_multiple_of(8) {
+        return None;
+    }
+    if let Some(sp) = cur.sp() {
+        // Sanity check: FP should lie at or above SP within reasonable thread stack distance (16 MiB).
+        if fp < sp || fp.saturating_sub(sp) > (16 << 20) {
+            return None;
+        }
+    }
+    let saved_fp = read_u64(fp)?;
+    let ret_pc = strip_pac_aarch64(read_u64(fp.wrapping_add(8))?, pac_insn_mask);
+    if !is_canonical_user_addr_aarch64(ret_pc) || !ret_pc.is_multiple_of(4) {
+        return None;
+    }
+    if saved_fp != 0 && saved_fp <= fp {
+        return None;
+    }
+    let mut next = *cur;
+    next.regs[Aarch64UnwindRegs::X29] = Some(saved_fp);
+    next.regs[Aarch64UnwindRegs::SP] = Some(fp.wrapping_add(16));
+    next.regs[Aarch64UnwindRegs::X30] = None;
+    next.pc = Some(ret_pc);
     Some(next)
 }
 
@@ -2519,5 +3132,316 @@ mod lld_layout_tests {
         assert_eq!(lb, "b/util.c");
         assert_eq!(lm, "main.c");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_frame_pointer_aarch64_handles_high_va_and_rejects_bad_frames() {
+        let mut mem: HashMap<u64, u64> = HashMap::new();
+        let sp = 0x0000_ffff_f700_0000u64;
+        let fp1 = sp + 0x20;
+        let fp2 = sp + 0x60;
+        let ret1 = 0x0000_ffff_f780_1234u64;
+        let ret2 = 0x0000_0000_0040_2008u64;
+
+        mem.insert(fp1, fp2);
+        mem.insert(fp1 + 8, ret1);
+        mem.insert(fp2, 0);
+        mem.insert(fp2 + 8, ret2);
+
+        let mut cur = Aarch64UnwindRegs::default();
+        cur.regs[Aarch64UnwindRegs::SP] = Some(sp);
+        cur.regs[Aarch64UnwindRegs::X29] = Some(fp1);
+        cur.regs[Aarch64UnwindRegs::X30] = Some(0x0000_ffff_f780_9999);
+        cur.pc = Some(0x0000_ffff_f780_1000);
+
+        let next = step_frame_pointer_aarch64(&cur, 0, |a| mem.get(&a).copied())
+            .expect("expected valid step to caller");
+        assert_eq!(next.pc(), Some(ret1));
+        assert_eq!(next.fp(), Some(fp2));
+        assert_eq!(next.sp(), Some(fp1 + 16));
+        assert_eq!(next.lr(), None);
+
+        let next2 = step_frame_pointer_aarch64(&next, 0, |a| mem.get(&a).copied())
+            .expect("expected second valid step");
+        assert_eq!(next2.pc(), Some(ret2));
+        assert_eq!(next2.fp(), Some(0));
+        assert!(step_frame_pointer_aarch64(&next2, 0, |a| mem.get(&a).copied()).is_none());
+
+        // Strip ARMv8.3 PAC tag bits from user-space return address when `pac_insn_mask != 0`.
+        let pac_mask = 0xff7f_0000_0000_0000u64;
+        let mut pac_mem = mem.clone();
+        pac_mem.insert(fp1 + 8, 0x3a52_ffff_f780_1234);
+        assert_eq!(
+            strip_pac_aarch64(0x3a52_ffff_f780_1234, pac_mask),
+            0x0000_ffff_f780_1234
+        );
+        let pac_next = step_frame_pointer_aarch64(&cur, pac_mask, |a| pac_mem.get(&a).copied())
+            .expect("expected PAC-stripped step to caller");
+        assert_eq!(pac_next.pc(), Some(ret1));
+
+        // Reject unaligned FP.
+        let mut bad_fp = cur;
+        bad_fp.regs[Aarch64UnwindRegs::X29] = Some(fp1 + 4);
+        assert!(step_frame_pointer_aarch64(&bad_fp, 0, |a| mem.get(&a).copied()).is_none());
+
+        // Reject non-canonical / unaligned return PC.
+        let mut bad_mem = mem.clone();
+        bad_mem.insert(fp1 + 8, ret1 + 2);
+        assert!(step_frame_pointer_aarch64(&cur, 0, |a| bad_mem.get(&a).copied()).is_none());
+        bad_mem.insert(fp1 + 8, 0xffff_8000_0000_1000);
+        assert!(step_frame_pointer_aarch64(&cur, 0, |a| bad_mem.get(&a).copied()).is_none());
+
+        // Reject non-monotonic FP cycle.
+        let mut cyc_mem = mem;
+        cyc_mem.insert(fp1, fp1);
+        assert!(step_frame_pointer_aarch64(&cur, 0, |a| cyc_mem.get(&a).copied()).is_none());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn aarch64_eh_frame_unwinds_omit_frame_pointer_and_rt_sigreturn() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let dir = std::env::temp_dir().join(format!("mpidbg-aarch64-cfi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("cfi_test.c");
+        let bin = dir.join("cfi_test");
+        std::fs::write(
+            &src,
+            r#"
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t in_handler = 0;
+
+static void sig_handler(int sig) {
+    (void)sig;
+    in_handler = 1;
+    pause();
+}
+
+__attribute__((noinline))
+static int leaf_pause(int trigger_sig) {
+    volatile int after = 0;
+    if (trigger_sig) {
+        raise(SIGUSR1);
+    } else {
+        puts("READY");
+        fflush(stdout);
+        pause();
+    }
+    after = trigger_sig + 1;
+    return after;
+}
+
+__attribute__((noinline))
+static int middle_fn(int trigger_sig) {
+    volatile int x = trigger_sig + 41;
+    int r = leaf_pause(trigger_sig);
+    return r + x;
+}
+
+__attribute__((noinline))
+static int outer_fn(int trigger_sig) {
+    volatile int y = trigger_sig + 7;
+    int r = middle_fn(trigger_sig);
+    return r + y;
+}
+
+int main(int argc, char **argv) {
+    int mode = (argc > 1 && argv[1][0] == 's') ? 1 : 0;
+    if (mode) {
+        struct sigaction sa = {0};
+        sa.sa_handler = sig_handler;
+        sigaction(SIGUSR1, &sa, NULL);
+    }
+    if (mode) {
+        puts("READY");
+        fflush(stdout);
+        /* spin briefly after raising inside signal handler via child sleep */
+    }
+    return outer_fn(mode) == 0;
+}
+"#,
+        )
+        .unwrap();
+
+        let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+        let ok = Command::new(&cc)
+            .args([
+                "-g",
+                "-O2",
+                "-fomit-frame-pointer",
+                "-fno-optimize-sibling-calls",
+                "-mbranch-protection=standard",
+                "-o",
+            ])
+            .arg(&bin)
+            .arg(&src)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        // 1. Deep 3-level `-O2 -fomit-frame-pointer` call chain.
+        let mut child = Command::new(&bin)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn cfi_test");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let cache = NodeSymbolCache::new();
+        let frames = crate::ptrace_aarch64::sample_process_stack(child.id(), 32, &cache)
+            .expect("sample omit-frame-pointer stack");
+        let names: Vec<&str> = frames.iter().map(|f| f.func.as_str()).collect();
+        let _ = child.kill();
+        let _ = child.wait();
+        for expected in ["leaf_pause", "middle_fn", "outer_fn", "main"] {
+            if !names.contains(&expected) {
+                let elf = CachedElfModule::load(&bin).expect("reload cfi_test");
+                let mut diag = String::new();
+                if let Some((eh, parsed_hdr, bases)) = elf.eh_frame.as_ref() {
+                    let sym_lp = elf.symbols.iter().find(|s| s.name == "leaf_pause");
+                    if let Some(s) = sym_lp {
+                        let probe = s.start_svma + 0x20;
+                        let fde_res =
+                            if let Some(table) = parsed_hdr.as_ref().and_then(|h| h.table()) {
+                                table.fde_for_address(eh, bases, probe, EhFrame::cie_from_offset)
+                            } else {
+                                eh.fde_for_address(bases, probe, EhFrame::cie_from_offset)
+                            };
+                        match fde_res {
+                            Ok(fde) => {
+                                let ra = fde.cie().return_address_register();
+                                let mut uctx = UnwindContext::new();
+                                let row_res =
+                                    fde.unwind_info_for_address(eh, bases, &mut uctx, probe);
+                                diag.push_str(&format!(
+                                    "probe=0x{probe:x} ra={ra:?} row={:?}",
+                                    row_res.map(|r| (r.cfa().clone(), r.register(ra)))
+                                ));
+                            }
+                            Err(e) => diag.push_str(&format!("probe=0x{probe:x} fde_err={e:?}")),
+                        }
+                    }
+                }
+                panic!(
+                    "expected `{expected}` in aarch64 CFI stack, got: {names:?}\n{diag}\nframes={frames:#?}"
+                );
+            }
+        }
+
+        // 2. Unwind across `__kernel_rt_sigreturn`.
+        let mut child_sig = Command::new(&bin)
+            .arg("s")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn cfi_test s");
+        line.clear();
+        BufReader::new(child_sig.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        let sig_frames = crate::ptrace_aarch64::sample_process_stack(child_sig.id(), 32, &cache)
+            .expect("sample signal stack");
+        let sig_names: Vec<&str> = sig_frames.iter().map(|f| f.func.as_str()).collect();
+        let _ = child_sig.kill();
+        let _ = child_sig.wait();
+        for expected in [
+            "sig_handler",
+            "__kernel_rt_sigreturn",
+            "leaf_pause",
+            "middle_fn",
+            "outer_fn",
+            "main",
+        ] {
+            assert!(
+                sig_names.contains(&expected),
+                "expected `{expected}` in aarch64 signal CFI stack, got: {sig_names:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizes_aarch64_negate_ra_state_without_corrupting_operands() {
+        // Minimal little-endian .eh_frame with 1 CIE (zR, fde_ptr_enc = udata4 = 0x03) + 1 FDE:
+        // - FDE initial_location intentionally contains byte `0x2d` (`0x0000_102d`).
+        // - FDE instructions:
+        //   * DW_CFA_advance_loc 4 (0x44)
+        //   * DW_CFA_AARCH64_negate_ra_state (0x2d) -> must become 0x00
+        //   * DW_CFA_def_cfa_offset 45 (0x0e, 0x2d) -> operand 0x2d must stay 0x2d!
+        //   * DW_CFA_offset r30, 4 (0x9e, 0x04)
+        let mut buf: Vec<u8> = Vec::new();
+        // CIE body: id(4) ver(1) "zR\0"(3) code_align(1) data_align(1) ra(1) aug_len(1) R=0x03(1) def_cfa sp,0(3)
+        let cie_body: [u8; 16] = [
+            0, 0, 0, 0, // cie_id = 0
+            1, // version = 1
+            b'z', b'R', 0,    // augmentation = "zR"
+            1,    // code_align = 1
+            0x78, // data_align = -8 (SLEB128)
+            30,   // ra_reg = x30
+            1,    // aug_len = 1
+            0x03, // fde_ptr_enc = DW_EH_PE_udata4
+            0x0c, 31, 0, // DW_CFA_def_cfa r31, 0
+        ];
+        buf.extend_from_slice(&(cie_body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&cie_body);
+
+        // FDE at offset 20; body_start = 24, so cie_id = 24 - 0 = 24.
+        let mut fde_body: Vec<u8> = Vec::new();
+        fde_body.extend_from_slice(&24u32.to_le_bytes());
+        let init_loc_off_in_buf = buf.len() + 4 + fde_body.len();
+        fde_body.extend_from_slice(&0x0000_102du32.to_le_bytes()); // initial_location with 0x2d!
+        fde_body.extend_from_slice(&0x0000_0040u32.to_le_bytes()); // address_range
+        fde_body.push(0); // FDE aug_len = 0
+        let insn_negate_off_in_buf = buf.len() + 4 + fde_body.len() + 1;
+        let def_cfa_operand_off_in_buf = buf.len() + 4 + fde_body.len() + 3;
+        fde_body.extend_from_slice(&[
+            0x44, // DW_CFA_advance_loc 4
+            0x2d, // DW_CFA_AARCH64_negate_ra_state -> becomes 0x00
+            0x0e, 0x2d, // DW_CFA_def_cfa_offset 45 -> operand 0x2d preserved!
+            0x9e, 0x04, // DW_CFA_offset r30, 4 (cfa - 32)
+            0x00, 0x00,
+        ]);
+        buf.extend_from_slice(&(fde_body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&fde_body);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // terminator
+
+        sanitize_aarch64_eh_frame_pac_ops(&mut buf, RunTimeEndian::Little, 8);
+
+        assert_eq!(buf[init_loc_off_in_buf], 0x2d, "initial_location untouched");
+        assert_eq!(buf[insn_negate_off_in_buf], 0x00, "0x2d rewritten to nop");
+        assert_eq!(
+            buf[def_cfa_operand_off_in_buf], 0x2d,
+            "operand 0x2d preserved"
+        );
+
+        let mut eh = EhFrame::from(EndianArcSlice::new(Arc::from(buf), RunTimeEndian::Little));
+        eh.set_address_size(8);
+        let bases = BaseAddresses::default().set_eh_frame(0);
+        let mut uctx = UnwindContext::new();
+        let row = eh
+            .unwind_info_for_address(&bases, &mut uctx, 0x1035, EhFrame::cie_from_offset)
+            .expect("sanitized .eh_frame must unwind cleanly in gimli 0.34.1");
+        assert_eq!(
+            *row.cfa(),
+            CfaRule::RegisterAndOffset {
+                register: Register(31),
+                offset: 45,
+            }
+        );
+        assert_eq!(row.register(Register(30)), Some(RegisterRule::Offset(-32)));
     }
 }

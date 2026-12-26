@@ -42,6 +42,12 @@ impl NodeRankManager {
     /// Picks the GDB for `pid`'s executable (cached per executable path).
     pub(super) async fn gdb_choice_for_pid(&self, pid: u32) -> GdbChoice {
         let exe = fs::read_link(format!("/proc/{pid}/exe")).unwrap_or_default();
+        self.gdb_choice_for_exe(&exe).await
+    }
+
+    /// Picks the GDB for `exe` without touching `/proc` (used by core-file triage and live ranks).
+    pub(super) async fn gdb_choice_for_exe(&self, exe: &std::path::Path) -> GdbChoice {
+        let exe = exe.to_path_buf();
         if let Some(c) = self.gdb_choice_by_exe.lock().await.get(&exe) {
             return c.clone();
         }
@@ -162,7 +168,7 @@ impl NodeRankManager {
                 {
                     let mut guard = mgr.ranks.lock().await;
                     for (&rank, mr) in guard.iter_mut() {
-                        if mr.exited || mr.gdb.is_some() || mr.sampling {
+                        if mr.exited || mr.gdb.is_some() || mr.sampling || mr.core_path.is_some() {
                             continue;
                         }
                         match read_proc_state_char(mr.pid) {
@@ -504,6 +510,8 @@ impl NodeRankManager {
                     exited: false,
                     heap_exit_pushed: false,
                     rr_port: None,
+                    core_path: None,
+                    core_signal: None,
                     swallow_initial_sigstop: Arc::new(AtomicBool::new(false)),
                     sigint_owner: Arc::new(AtomicU8::new(SIGINT_USER)),
                     gdb: None,
@@ -555,6 +563,8 @@ impl NodeRankManager {
                     exited: false,
                     heap_exit_pushed: false,
                     rr_port: Some(port),
+                    core_path: None,
+                    core_signal: None,
                     swallow_initial_sigstop: Arc::new(AtomicBool::new(false)),
                     sigint_owner: Arc::new(AtomicU8::new(SIGINT_USER)),
                     gdb: None,
@@ -593,26 +603,111 @@ impl NodeRankManager {
         }
     }
 
+    /// Registers a post-mortem core-file rank (`mpidbg core`): no live PID, no ptrace, no signals.
+    /// Returns `(top_frame, terminating_signal)`.
+    pub async fn register_core_rank(
+        self: &Arc<Self>,
+        rank: u32,
+        exe_path: PathBuf,
+        core_path: PathBuf,
+    ) -> Result<(Option<StackFrameWire>, Option<String>)> {
+        {
+            let mut guard = self.ranks.lock().await;
+            guard.insert(
+                rank,
+                ManagedRank {
+                    rank,
+                    pid: 0,
+                    exe_path,
+                    paused_sigstop: true,
+                    crash_trapped: false,
+                    exited: false,
+                    heap_exit_pushed: false,
+                    rr_port: None,
+                    core_path: Some(core_path),
+                    core_signal: None,
+                    swallow_initial_sigstop: Arc::new(AtomicBool::new(false)),
+                    sigint_owner: Arc::new(AtomicU8::new(SIGINT_USER)),
+                    gdb: None,
+                    last_gdb_use: std::time::Instant::now(),
+                    selected_frame_level: None,
+                    selected_frame_lwp: None,
+                    is_gpu: false,
+                    trace_active: false,
+                    bkpt_global_to_gdb: HashMap::new(),
+                    bkpt_gdb_to_global: HashMap::new(),
+                    bkpt_pending: std::collections::HashSet::new(),
+                    sampling: false,
+                },
+            );
+        }
+        let g = self.ensure_gdb_for_rank(rank).await?;
+        let top = g
+            .stack_list_frames(Some(0), Some(0))
+            .await
+            .ok()
+            .and_then(|mut f| {
+                f.iter_mut()
+                    .for_each(|fr| fr.func = mpidbg_unwind::demangle_symbol(&fr.func));
+                f.into_iter().next()
+            });
+        let signal = self
+            .ranks
+            .lock()
+            .await
+            .get(&rank)
+            .and_then(|m| m.core_signal.clone());
+        Ok((top, signal))
+    }
+
     /// Attaches GDB to every listed rank that has none yet, several at a time. A rank's GDB start-up
     /// (spawn, attach, symbol load from the shared filesystem) takes ~0.5 s or more, so doing 128 of
     /// them one after another per node dominated every first command at scale. Concurrency is
     /// `MPIDBG_GDB_ATTACH_PAR` (default: the CPUs available to the daemon, clamped to 4..=16). Failures are left for the per-rank call to report.
     pub(super) async fn cleanup_and_shutdown(&self, detach_cleanly: bool) {
-        let entries: Vec<(u32, bool, Option<Arc<GdbSession>>, bool)> = {
+        struct ShutdownEntry {
+            pid: u32,
+            was_paused_sigstop: bool,
+            gdb: Option<Arc<GdbSession>>,
+            is_rr: bool,
+            is_core: bool,
+        }
+        let entries: Vec<ShutdownEntry> = {
             let mut guard = self.ranks.lock().await;
             guard
                 .values_mut()
                 .map(|mr| {
-                    let g = mr.gdb.take();
-                    let p = mr.paused_sigstop;
+                    let gdb = mr.gdb.take();
+                    let was_paused_sigstop = mr.paused_sigstop;
                     mr.paused_sigstop = false;
                     mr.exited = true;
-                    (mr.pid, p, g, mr.rr_port.is_some())
+                    ShutdownEntry {
+                        pid: mr.pid,
+                        was_paused_sigstop,
+                        gdb,
+                        is_rr: mr.rr_port.is_some(),
+                        is_core: mr.core_path.is_some() || mr.pid == 0,
+                    }
                 })
                 .collect()
         };
 
-        for (pid, was_paused_sigstop, maybe_gdb, is_rr) in entries {
+        for ShutdownEntry {
+            pid,
+            was_paused_sigstop,
+            gdb: maybe_gdb,
+            is_rr,
+            is_core,
+        } in entries
+        {
+            if is_core {
+                // CRITICAL: never call `libc::kill(0, ...)` (which signals the whole process group)
+                // or `target-detach` on a core-file session.
+                if let Some(g) = maybe_gdb {
+                    let _ = g.shutdown().await;
+                }
+                continue;
+            }
             if is_rr {
                 // `rr replay -s` exits (and reaps its replayed tracee) when the debugger goes away;
                 // a bare SIGKILL would orphan the tracee, which keeps hardware perf counters busy and

@@ -841,6 +841,10 @@ impl SessionController {
         self.attached_mode
     }
 
+    pub fn is_core_mode(&self) -> bool {
+        self.launch_opts.lock().unwrap().core_mode
+    }
+
     pub fn with_psets<R>(&self, f: impl FnOnce(&PsetRegistry) -> R) -> R {
         let st = self.state.lock().unwrap();
         f(&st.psets)
@@ -1138,13 +1142,26 @@ impl SessionController {
         if active_target.is_empty() {
             return Vec::new();
         }
-        self.coord
+        let res = self
+            .coord
             .execute(
                 &active_target,
                 DownstreamCmd::Continue,
                 Duration::from_secs(60),
             )
-            .await
+            .await;
+        // A rank whose continue was refused (e.g. read-only core-file session) never resumed and
+        // will never report a stop: put it back in `$stopped` so callers do not wait forever.
+        let mut refused = RankSet::default();
+        for (ranks, payload) in &res {
+            if matches!(payload, AggregatedPayload::Error { .. }) {
+                refused = &refused | ranks;
+            }
+        }
+        if !refused.is_empty() {
+            self.state.lock().unwrap().psets.mark_stopped(&refused);
+        }
+        res
     }
 
     pub async fn step_cmd(

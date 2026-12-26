@@ -89,6 +89,8 @@ pub struct LaunchOptions {
     pub rr_replay_ranks: u32,
     /// Pre-OOM node memory threshold (`run --mem-threshold`, `WI-081`).
     pub mem_threshold: Option<mpidbg_protocol::MemThresholdWire>,
+    /// Post-mortem ELF core-file triage session (`mpidbg core`): read-only, no live processes.
+    pub core_mode: bool,
 }
 
 /// `rewrite_launch_command` with rank-shim instrumentation flags.

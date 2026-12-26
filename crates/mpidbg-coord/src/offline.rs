@@ -830,7 +830,15 @@ async fn fault_root_cause(
         .iter()
         .rev()
         .find(|e| e.kind == "event" && e.text.contains("survivors paused"))
-        .and_then(|e| e.text.split_whitespace().next().map(String::from));
+        .and_then(|e| e.text.split_whitespace().next().map(String::from))
+        .or_else(|| {
+            let reasons = sess.fault_reasons();
+            faulting.iter().find_map(|r| {
+                reasons
+                    .get(&r)
+                    .and_then(|s| s.split([':', ' ']).next().map(String::from))
+            })
+        });
     let all = sess
         .with_psets(|ps| ps.all().clone())
         .difference(&sess.exited_ranks());
@@ -988,6 +996,42 @@ pub async fn run_offline(
             Ok(_) => {}
             Err(_) => {} // recorded; keep going so the report still captures the run
         }
+    }
+
+    // Post-mortem core-file sessions (`mpidbg core`): triage directly without resuming or arming
+    // breakpoints.
+    if sess.is_core_mode() {
+        if !sess.with_psets(|ps| ps.faulting().is_empty()) {
+            let rc = fault_root_cause(engine, rec, &sess).await;
+            rec.set_outcome("fault", rc.summary.clone(), Some(rc));
+        } else {
+            let live = sess
+                .with_psets(|ps| ps.all().clone())
+                .difference(&sess.exited_ranks());
+            let tree = sess.fetch_parallel_stack_tree(&live, 32).await;
+            rec.snapshot("postmortem", &tree);
+            let mut rc = analyze_hang(&tree, &live);
+            rc.kind = "postmortem".into();
+            rc.summary = format!(
+                "Post-mortem snapshot of {} rank(s) ({})",
+                live.len(),
+                format_rank_ranges(&live)
+            );
+            if live.len() >= 2 {
+                if let Ok(div_rep) = crate::command_engine::analyze_why_diverged_structured(
+                    &sess,
+                    &live,
+                    Some(&tree),
+                )
+                .await
+                {
+                    rc.details.extend(div_rep.text.lines().map(String::from));
+                    rc.divergence = Some(div_rep);
+                }
+            }
+            rec.set_outcome("postmortem", rc.summary.clone(), Some(rc));
+        }
+        return Ok(());
     }
 
     // Optional periodic stack snapshots while ranks run.

@@ -314,4 +314,397 @@ impl SessionController {
             scheduler_job,
         })
     }
+
+    /// Opens a set of post-mortem ELF core files (`mpidbg core <exe> <core>...`) inside a single
+    /// local daemon without launching MPI or attaching to live processes.
+    pub async fn open_core_files(
+        exe: &Path,
+        cores: &[PathBuf],
+        daemon_bin: &Path,
+        cfg: TreeConfig,
+    ) -> Result<Self> {
+        if !exe.is_file() {
+            bail!(
+                "Executable `{}` does not exist or is not a file",
+                exe.display()
+            );
+        }
+        let exe_abs = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        let rank_cores = discover_core_files(cores)?;
+        let expected_ranks = rank_cores.len();
+
+        let host = local_coord_hostname();
+        let bind_ip = resolve_cluster_host_ip(&host);
+        let coord = Arc::new(TreeCoordinator::bind(&format!("{bind_ip}:0"), cfg).await?);
+        let coord_addr_str = coord.listen_addr().to_string();
+        let auth_token_hex = encode_auth_token(&coord.auth_token());
+        let unsol_rx = coord.subscribe_events();
+
+        let mut cmd = Command::new(daemon_bin);
+        cmd.args(["--core-session", "--coord", &coord_addr_str, "--"])
+            .arg(&exe_abs);
+        for (rank, core_path) in &rank_cores {
+            cmd.arg(format!("{rank}={}", core_path.display()));
+        }
+        let mut child = cmd
+            .env("MPIDBG_INTERNAL_DAEMON", "1")
+            .env(AUTH_TOKEN_ENV, &auth_token_hex)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| {
+                format!("Failed spawning `{}` --core-session", daemon_bin.display())
+            })?;
+
+        let stderr_tail = Arc::new(Mutex::new(Vec::<String>::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let mut guard = tail.lock().unwrap();
+                    if guard.len() == STDERR_TAIL_LINES {
+                        guard.remove(0);
+                    }
+                    guard.push(line);
+                }
+            });
+        }
+
+        let startup_timeout = env_duration_secs("MPIDBG_STARTUP_TIMEOUT", 60);
+        let deadline = tokio::time::Instant::now() + startup_timeout;
+        loop {
+            if coord.reachable_ranks().len() >= expected_ranks as u64 {
+                break;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                let tail = stderr_tail.lock().unwrap().join(" | ");
+                bail!(
+                    "core-session daemon exited early ({status}){}",
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {tail}")
+                    }
+                );
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = child.kill().await;
+                let tail = stderr_tail.lock().unwrap().join(" | ");
+                bail!(
+                    "Timed out opening core files ({}/{expected_ranks} ranks ready){}",
+                    coord.reachable_ranks().len(),
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {tail}")
+                    }
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let discovered = coord.reachable_ranks();
+        let world_size = discovered
+            .iter()
+            .next_back()
+            .map(|max_r| max_r + 1)
+            .unwrap_or(1);
+        let mut psets = PsetRegistry::new(world_size);
+        psets.mark_stopped(&discovered);
+
+        let shared = Arc::new(Mutex::new(SessionSharedState {
+            psets,
+            exited: RankSet::empty(),
+            latest_frames: HashMap::new(),
+            gpu_focus: HashMap::new(),
+            fault_reason: HashMap::new(),
+            heap_errors: HashMap::new(),
+            heap_suppressions: crate::memory::HeapSuppressionList::default(),
+            suppressed_heap_errors: Vec::new(),
+            heap_custom_allocs: Vec::new(),
+            exit_status: HashMap::new(),
+            stop_notes: HashMap::new(),
+            notices: Vec::new(),
+            shown_notice_count: 0,
+            breakpoints: HashMap::new(),
+            preload_libs: Vec::new(),
+            barriers: HashMap::new(),
+            trace_log: std::collections::VecDeque::new(),
+            sanitizer_cache: Vec::new(),
+            exit_heap_samples: HashMap::new(),
+            raise_bkpts: HashSet::new(),
+            raise_stopped: RankSet::default(),
+        }));
+        let (state_tick_tx, state_tick_rx) = watch::channel(0u64);
+        let (events_tx, _) = broadcast::channel(512);
+
+        Self::spawn_event_pump(
+            Arc::clone(&coord),
+            Arc::clone(&shared),
+            unsol_rx,
+            state_tick_tx.clone(),
+            events_tx.clone(),
+        );
+
+        let ctrl = Self {
+            coord,
+            state: shared,
+            state_tick_tx,
+            state_tick_rx,
+            events_tx,
+            next_bkpt_id: AtomicU32::new(1),
+            launcher_child: Mutex::new(Some(child)),
+            attached_mode: false,
+            show_system_threads: std::sync::atomic::AtomicBool::new(false),
+            thread_scope: std::sync::Mutex::new(None),
+            launch_opts: Mutex::new(LaunchOptions {
+                core_mode: true,
+                ..Default::default()
+            }),
+            scheduler_job: None,
+        };
+
+        // Wait briefly for the daemon's initial Stopped events (carrying top frames & fatal
+        // signals such as SIGSEGV) to arrive so `$faulting` and `ranks` are populated immediately.
+        let mut tick = ctrl.state_tick_rx.clone();
+        let ev_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < ev_deadline {
+            let have_frames = ctrl.state.lock().unwrap().latest_frames.len();
+            if have_frames >= expected_ranks {
+                break;
+            }
+            if timeout(Duration::from_millis(250), tick.changed())
+                .await
+                .is_err()
+                && have_frames > 0
+            {
+                break;
+            }
+        }
+        Ok(ctrl)
+    }
+}
+
+/// Checks the ELF header for `ET_CORE` (`e_type == 4`).
+pub fn is_elf_core_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 20];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    if &hdr[0..4] != b"\x7fELF" {
+        return false;
+    }
+    let e_type = match hdr[5] {
+        1 => u16::from_le_bytes([hdr[16], hdr[17]]),
+        2 => u16::from_be_bytes([hdr[16], hdr[17]]),
+        _ => return false,
+    };
+    e_type == 4
+}
+
+fn natural_key(path: &Path) -> Vec<(bool, u64, String)> {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    let mut chars = name.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_ascii_digit() {
+            let mut digits = String::new();
+            while let Some(&d) = chars.peek() {
+                if d.is_ascii_digit() {
+                    digits.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let n = digits.parse::<u64>().unwrap_or(u64::MAX);
+            out.push((true, n, digits));
+        } else {
+            let mut text = String::new();
+            while let Some(&t) = chars.peek() {
+                if !t.is_ascii_digit() {
+                    text.push(t);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            out.push((false, 0, text));
+        }
+    }
+    out
+}
+
+fn parse_rank_token(name: &str) -> Option<u32> {
+    let lower = name.to_ascii_lowercase();
+    for prefix in ["rank-", "rank_"] {
+        if let Some(idx) = lower.find(prefix) {
+            let rest = &lower[idx + prefix.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return digits.parse::<u32>().ok();
+            }
+        }
+    }
+    None
+}
+
+fn parse_core_suffix_rank(name: &str) -> Option<u32> {
+    let lower = name.to_ascii_lowercase();
+    let rest = lower.strip_prefix("core")?;
+    let rest = rest
+        .strip_prefix('.')
+        .or_else(|| rest.strip_prefix('_'))
+        .or_else(|| rest.strip_prefix('-'))?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let after = &rest[digits.len()..];
+    if !digits.is_empty() && (after.is_empty() || after.starts_with('.')) {
+        digits.parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+/// Resolves core file paths (or directories containing core dumps) into `(rank, canonical_path)`.
+pub fn discover_core_files(inputs: &[PathBuf]) -> Result<Vec<(u32, PathBuf)>> {
+    let mut files = Vec::new();
+    for inp in inputs {
+        if inp.is_dir() {
+            let mut dir_cores = Vec::new();
+            for entry in std::fs::read_dir(inp)
+                .with_context(|| format!("Failed reading core directory `{}`", inp.display()))?
+            {
+                let entry = entry?;
+                let p = entry.path();
+                if p.is_file() && is_elf_core_file(&p) {
+                    dir_cores.push(std::fs::canonicalize(&p).unwrap_or(p));
+                }
+            }
+            dir_cores.sort_by_key(|a| natural_key(a));
+            files.extend(dir_cores);
+        } else if inp.is_file() {
+            if !is_elf_core_file(inp) {
+                bail!("`{}` is not a valid ELF core file", inp.display());
+            }
+            files.push(std::fs::canonicalize(inp).unwrap_or_else(|_| inp.clone()));
+        } else {
+            bail!("Core file or directory `{}` does not exist", inp.display());
+        }
+    }
+    if files.is_empty() {
+        bail!("No valid ELF core files found");
+    }
+
+    // 1. Prefer explicit `rank-<R>` / `rank_<R>` filenames when unique.
+    let explicit: Option<Vec<(u32, PathBuf)>> = files
+        .iter()
+        .map(|p| {
+            let name = p.file_name()?.to_string_lossy();
+            Some((parse_rank_token(&name)?, p.clone()))
+        })
+        .collect();
+    if let Some(mut pairs) = explicit {
+        let uniq: HashSet<u32> = pairs.iter().map(|(r, _)| *r).collect();
+        if uniq.len() == pairs.len() {
+            pairs.sort_by_key(|(r, _)| *r);
+            return Ok(pairs);
+        }
+    }
+
+    // 2. Otherwise honor `core[._-]<R>` when IDs form a contiguous `0..N` range.
+    let by_suffix: Option<Vec<(u32, PathBuf)>> = files
+        .iter()
+        .map(|p| {
+            let name = p.file_name()?.to_string_lossy();
+            Some((parse_core_suffix_rank(&name)?, p.clone()))
+        })
+        .collect();
+    if let Some(mut pairs) = by_suffix {
+        pairs.sort_by_key(|(r, _)| *r);
+        let contiguous = pairs
+            .iter()
+            .enumerate()
+            .all(|(idx, (r, _))| *r as usize == idx);
+        if contiguous {
+            return Ok(pairs);
+        }
+    }
+
+    // 3. Fall back to sequential rank assignment `0..N`.
+    Ok(files
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| (i as u32, p))
+        .collect())
+}
+
+#[cfg(test)]
+mod core_discovery_tests {
+    use super::*;
+
+    fn write_fake_elf(path: &Path, e_type: u16, little_endian: bool) {
+        let mut hdr = [0u8; 64];
+        hdr[0..4].copy_from_slice(b"\x7fELF");
+        hdr[4] = 2; // 64-bit
+        hdr[5] = if little_endian { 1 } else { 2 };
+        let tb = if little_endian {
+            e_type.to_le_bytes()
+        } else {
+            e_type.to_be_bytes()
+        };
+        hdr[16..18].copy_from_slice(&tb);
+        std::fs::write(path, hdr).unwrap();
+    }
+
+    #[test]
+    fn validates_elf_core_header_and_discovers_ranks() {
+        let dir = std::env::temp_dir().join(format!("mpidbg-core-disc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        write_fake_elf(&dir.join("core.2"), 4, true);
+        write_fake_elf(&dir.join("core.0"), 4, true);
+        write_fake_elf(&dir.join("core.1"), 4, false);
+        write_fake_elf(&dir.join("not_core.bin"), 2, true); // ET_EXEC
+        std::fs::write(dir.join("notes.txt"), "hello").unwrap();
+
+        assert!(is_elf_core_file(&dir.join("core.0")));
+        assert!(is_elf_core_file(&dir.join("core.1")));
+        assert!(!is_elf_core_file(&dir.join("not_core.bin")));
+        assert!(!is_elf_core_file(&dir.join("notes.txt")));
+
+        let found = discover_core_files(std::slice::from_ref(&dir)).expect("discover dir");
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].0, 0);
+        assert!(found[0].1.ends_with("core.0"));
+        assert_eq!(found[1].0, 1);
+        assert!(found[1].1.ends_with("core.1"));
+        assert_eq!(found[2].0, 2);
+        assert!(found[2].1.ends_with("core.2"));
+
+        // Explicit non-core file must be rejected.
+        assert!(discover_core_files(&[dir.join("notes.txt")]).is_err());
+
+        // `rank-<R>` naming supports sparse rank IDs.
+        let sparse = dir.join("sparse");
+        std::fs::create_dir_all(&sparse).unwrap();
+        write_fake_elf(&sparse.join("app-rank-7.core"), 4, true);
+        write_fake_elf(&sparse.join("app-rank-2.core"), 4, true);
+        let sparse_found = discover_core_files(&[sparse]).expect("discover sparse");
+        assert_eq!(
+            sparse_found.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            vec![2, 7]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

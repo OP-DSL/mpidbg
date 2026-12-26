@@ -73,6 +73,10 @@ struct ManagedRank {
     heap_exit_pushed: bool,
     /// `rr replay -s <port>` server this rank is debugged through (replay sessions, `WI-022`).
     rr_port: Option<u16>,
+    /// Post-mortem ELF core file path (`mpidbg core`): static, read-only, `pid == 0`.
+    core_path: Option<PathBuf>,
+    /// Terminating signal reported by GDB when loading `core_path` (e.g. `SIGSEGV`).
+    core_signal: Option<String>,
     swallow_initial_sigstop: Arc<AtomicBool>,
     /// Who the next `SIGINT` stop of the attached GDB belongs to (`SIGINT_USER`, ...; `BUG-031`).
     sigint_owner: Arc<AtomicU8>,
@@ -400,21 +404,27 @@ pub struct NodeRankManager {
 }
 
 /// Returns `true` when the fast out-of-process `ptrace` + `.eh_frame` unwinder is available
-/// (currently `linux` + `x86_64`), unless `MPIDBG_FORCE_GDB_STACKS=1` forces the GDB fallback path
-/// (`WI-090`).
+/// (Linux `x86_64` and Linux `aarch64`), unless `MPIDBG_FORCE_GDB_STACKS=1` forces the GDB
+/// fallback path (`WI-090`).
 fn fast_unwinder_available() -> bool {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     {
         std::env::var_os("MPIDBG_FORCE_GDB_STACKS").is_none()
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     {
         false
     }
 }
 
 /// Returns `true` when native top-frame stop sampling is available on this platform
-/// (Linux `x86_64` via `.eh_frame` and Linux `aarch64` via `PTRACE_GETREGSET` + FP chain).
+/// (Linux `x86_64` and Linux `aarch64` via `.eh_frame` CFI + frame-pointer fallback).
 fn top_frame_sampler_available() -> bool {
     cfg!(all(
         target_os = "linux",
@@ -430,12 +440,15 @@ impl NodeRankManager {
         {
             return;
         }
-        let message = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let message = if cfg!(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) {
             "MPIDBG_FORCE_GDB_STACKS is set; using GDB backtraces instead of the fast native unwinder"
                 .to_string()
         } else {
             format!(
-                "fast native stack unwinder is x86_64-Linux-only (node is {}/{}); using GDB backtraces (top-frame stop sampling remains native)",
+                "fast native stack unwinder is Linux x86_64/aarch64-only (node is {}/{}); using GDB backtraces",
                 std::env::consts::ARCH,
                 std::env::consts::OS
             )

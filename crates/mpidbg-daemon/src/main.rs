@@ -24,6 +24,10 @@ struct Args {
     #[arg(long)]
     attach_pbs_job: Option<String>,
 
+    /// Serve post-mortem ELF core files (`mpidbg core`): `<exe> <rank>=<core>...`.
+    #[arg(long)]
+    core_session: bool,
+
     /// Rank shim: preload the heap tracker (`mpidbg run --heap`).
     #[arg(long)]
     heap: bool,
@@ -212,6 +216,31 @@ fn main() -> Result<()> {
             let auth_token = load_auth_token()?;
             return mpidbg_daemon::node_manager::run_attach_pbs_node_daemon(
                 coord_addr, job_id, auth_token,
+            )
+            .await;
+        }
+
+        if args.core_session {
+            let coord_str = args
+                .coord
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("--core-session requires --coord <host:port>"))?;
+            let coord_addr: SocketAddr = coord_str.parse()?;
+            let auth_token = load_auth_token()?;
+            if args.target_argv.len() < 2 {
+                bail!("--core-session requires <exe> <rank>=<core_path>...");
+            }
+            let exe_path = std::path::PathBuf::from(&args.target_argv[0]);
+            let mut rank_cores = Vec::with_capacity(args.target_argv.len() - 1);
+            for item in &args.target_argv[1..] {
+                let (rk_s, cp_s) = item.split_once('=').ok_or_else(|| {
+                    anyhow::anyhow!("invalid core spec `{item}` (expected <rank>=<core_path>)")
+                })?;
+                let rank: u32 = rk_s.parse()?;
+                rank_cores.push((rank, std::path::PathBuf::from(cp_s)));
+            }
+            return mpidbg_daemon::node_manager::run_core_node_daemon(
+                coord_addr, exe_path, rank_cores, auth_token,
             )
             .await;
         }
