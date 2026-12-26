@@ -3388,11 +3388,11 @@ int main(int argc, char **argv) {
         let cie_body: [u8; 16] = [
             0, 0, 0, 0, // cie_id = 0
             1, // version = 1
-            b'z', b'R', 0, // augmentation = "zR"
-            1, // code_align = 1
+            b'z', b'R', 0,    // augmentation = "zR"
+            1,    // code_align = 1
             0x78, // data_align = -8 (SLEB128)
-            30, // ra_reg = x30
-            1, // aug_len = 1
+            30,   // ra_reg = x30
+            1,    // aug_len = 1
             0x03, // fde_ptr_enc = DW_EH_PE_udata4
             0x0c, 31, 0, // DW_CFA_def_cfa r31, 0
         ];
