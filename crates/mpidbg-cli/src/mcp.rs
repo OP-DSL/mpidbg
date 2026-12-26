@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -379,7 +379,7 @@ fn kill_process_group(pid: Option<u32>) {
 }
 
 async fn run_mpidbg_subcommand(
-    exe: &PathBuf,
+    exe: &Path,
     args: &[String],
     cwd: Option<&str>,
     timeout_secs: u64,
@@ -709,7 +709,7 @@ fn bad_args(msg: impl Into<String>) -> Result<Option<Value>> {
 }
 
 async fn handle_tool_call(
-    exe: &PathBuf,
+    exe: &Path,
     params: &Value,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<Option<Value>> {
@@ -1087,7 +1087,7 @@ fn send_response(out_tx: &mpsc::UnboundedSender<String>, resp: &JsonRpcResponse)
 /// Processes a single JSON-RPC 2.0 request line, spawning `tools/call` concurrently so slow calls
 /// never block control requests or `notifications/cancelled`.
 async fn dispatch_message(
-    exe: &PathBuf,
+    exe: &Path,
     req: JsonRpcRequest,
     out_tx: &mpsc::UnboundedSender<String>,
     in_flight: &InFlightMap,
@@ -1149,7 +1149,7 @@ async fn dispatch_message(
             let (cancel_tx, cancel_rx) = watch::channel(false);
             in_flight.lock().await.insert(key.clone(), cancel_tx);
 
-            let exe = exe.clone();
+            let exe = exe.to_path_buf();
             let params = req.params;
             let out_tx = out_tx.clone();
             let in_flight = Arc::clone(in_flight);
@@ -1444,7 +1444,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_kills_child_process_group_promptly() {
-        let exe = PathBuf::from("/bin/sh");
+        let exe = std::path::PathBuf::from("/bin/sh");
         let args = vec!["-c".into(), "sleep 30".into()];
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let started = std::time::Instant::now();

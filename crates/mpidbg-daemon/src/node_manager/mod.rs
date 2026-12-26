@@ -435,6 +435,7 @@ fn sample_local_stack(
 #[cfg(test)]
 mod trace_parse_tests {
     use super::*;
+    use crate::node_manager::dispatch::is_c_family_location;
 
     #[test]
     fn drains_split_and_multiple_trace_records() {
