@@ -129,6 +129,9 @@ pub struct Logbook {
     /// Path to the exported CSV leak report, if written (`WI-078`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leak_report_csv: Option<String>,
+    /// Batch-scheduler job metadata (PBS or Slurm), when available (`WI-030`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler_job: Option<crate::scheduler::SchedulerJobInfo>,
 }
 
 /// Incrementally built logbook shared with the event collector task.
@@ -163,6 +166,7 @@ impl LogbookRecorder {
                 entries: Vec::new(),
                 leak_report: None,
                 leak_report_csv: None,
+                scheduler_job: crate::scheduler::SchedulerJobInfo::from_env(),
             })),
         }
     }
@@ -295,9 +299,13 @@ impl LogbookRecorder {
     pub fn set_job_info(&self, sess: &SessionController) {
         let ws = sess.with_psets(|ps| ps.world_size());
         let nodes = sess.coordinator().registered_nodes().len();
+        let sched = sess.scheduler_job();
         let mut lb = self.inner.lock().unwrap();
         lb.world_size = ws;
         lb.nodes = nodes;
+        if sched.is_some() {
+            lb.scheduler_job = sched;
+        }
     }
 
     pub fn set_outcome(&self, outcome: &str, detail: impl Into<String>, root: Option<RootCause>) {
@@ -1421,14 +1429,27 @@ table{{border-collapse:collapse;width:100%;font-size:13px}}td,th{{border-bottom:
 .spark{{width:100%;height:60px}}.spark polyline{{fill:none;stroke:var(--line);stroke-width:1.5;vector-effect:non-scaling-stroke}}\
 td.k{{white-space:nowrap;color:var(--muted)}}</style></head><body>"
     );
+    let sched_html = lb
+        .scheduler_job
+        .as_ref()
+        .map(|j| {
+            let nf = j
+                .nodefile
+                .as_deref()
+                .map(|p| format!(" · nodefile <code>{}</code>", esc(p)))
+                .unwrap_or_default();
+            format!(" · {}{nf}", esc(&j.summary()))
+        })
+        .unwrap_or_default();
     let _ = write!(
         h,
-        "<h1>mpidbg logbook <span class=\"badge {badge}\">{}</span></h1><p class=\"muted\">mpidbg {} · {} mode · {} rank(s) on {} node(s) · {:.1}s · started unix {}</p><p><code>{}</code></p>",
+        "<h1>mpidbg logbook <span class=\"badge {badge}\">{}</span></h1><p class=\"muted\">mpidbg {} · {} mode · {} rank(s) on {} node(s){} · {:.1}s · started unix {}</p><p><code>{}</code></p>",
         esc(&lb.outcome),
         esc(&lb.mpidbg_version),
         esc(&lb.mode),
         lb.world_size,
         lb.nodes,
+        sched_html,
         lb.duration_s,
         lb.started_unix,
         esc(&lb.launch.join(" "))
@@ -1596,6 +1617,8 @@ pub struct AgentDigestJson {
     pub leak_report: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leak_report_csv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduler_job: Option<crate::scheduler::SchedulerJobInfo>,
 }
 
 fn is_silent_nonzero_exit(lb: &Logbook) -> bool {
@@ -1863,6 +1886,7 @@ pub fn build_agent_digest_json(lb: &Logbook) -> AgentDigestJson {
         suggestions: next_step_suggestions(lb),
         leak_report: lb.leak_report.clone(),
         leak_report_csv: lb.leak_report_csv.clone(),
+        scheduler_job: lb.scheduler_job.clone(),
     }
 }
 
@@ -1881,6 +1905,14 @@ pub fn render_agent_digest(lb: &Logbook) -> String {
         "- **Job:** {} rank(s) across {} node(s) | **Duration:** {:.2}s",
         lb.world_size, lb.nodes, lb.duration_s
     );
+    if let Some(j) = &lb.scheduler_job {
+        let nf = j
+            .nodefile
+            .as_deref()
+            .map(|p| format!(" | **Nodefile:** `{p}`"))
+            .unwrap_or_default();
+        let _ = writeln!(md, "- **Scheduler:** {}{nf}", j.summary());
+    }
     let _ = writeln!(md, "- **Launch:** `{}`", lb.launch.join(" "));
 
     if let Some(rc) = &lb.root_cause {
@@ -2288,5 +2320,42 @@ mod tests {
         let dj2 = build_agent_digest_json(&lb2);
         assert!(dj2.suggestions.iter().any(|s| s.contains("diff-run")));
         assert!(dj2.suggestions.iter().any(|s| s.contains("outliers")));
+    }
+
+    #[test]
+    fn wi030_pbs_scheduler_job_metadata_appears_in_reports_and_digests() {
+        let rec = LogbookRecorder::new(
+            "offline",
+            vec!["mpirun".into(), "-np".into(), "4".into(), "./app".into()],
+        );
+        {
+            let mut lb = rec.inner.lock().unwrap();
+            lb.world_size = 4;
+            lb.nodes = 2;
+            lb.scheduler_job = Some(crate::scheduler::SchedulerJobInfo {
+                scheduler: "PBS".into(),
+                job_id: "4201.pbs-server".into(),
+                queue: Some("prod".into()),
+                nodefile: Some("/var/spool/pbs/aux/4201".into()),
+                job_name: Some("cfd_run".into()),
+            });
+        }
+        let lb = rec.finish();
+        let html = render_html(&lb);
+        assert!(html.contains("PBS job 4201.pbs-server"), "{html}");
+        assert!(html.contains("queue prod"), "{html}");
+        assert!(html.contains("/var/spool/pbs/aux/4201"), "{html}");
+        let md = render_agent_digest(&lb);
+        assert!(
+            md.contains("**Scheduler:** PBS job 4201.pbs-server"),
+            "{md}"
+        );
+        let dj = build_agent_digest_json(&lb);
+        assert_eq!(
+            dj.scheduler_job.as_ref().map(|j| j.job_id.as_str()),
+            Some("4201.pbs-server")
+        );
+        let json_str = serde_json::to_string(&lb).unwrap();
+        assert!(json_str.contains("4201.pbs-server"));
     }
 }

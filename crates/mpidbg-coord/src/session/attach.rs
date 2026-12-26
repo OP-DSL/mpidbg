@@ -295,6 +295,10 @@ impl SessionController {
             events_tx.clone(),
         );
 
+        let scheduler_job = Some(match &target {
+            AttachTarget::Slurm(id) => crate::scheduler::SchedulerJobInfo::for_slurm_job(*id),
+            AttachTarget::Pbs(id) => crate::scheduler::SchedulerJobInfo::for_pbs_job(id),
+        });
         Ok(Self {
             coord,
             state: shared,
@@ -307,6 +311,7 @@ impl SessionController {
             show_system_threads: std::sync::atomic::AtomicBool::new(false),
             thread_scope: std::sync::Mutex::new(None),
             launch_opts: Mutex::new(LaunchOptions::default()),
+            scheduler_job,
         })
     }
 

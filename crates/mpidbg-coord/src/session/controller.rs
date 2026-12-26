@@ -159,6 +159,8 @@ pub struct SessionController {
     thread_scope: std::sync::Mutex<Option<mpidbg_protocol::ThreadSel>>,
     /// Instrumentation the job was launched with (`run --heap / --sanitizers`).
     launch_opts: Mutex<LaunchOptions>,
+    /// Batch-scheduler job metadata (PBS or Slurm), when running inside or attached to a job (`WI-030`).
+    scheduler_job: Option<crate::scheduler::SchedulerJobInfo>,
 }
 
 impl SessionController {
@@ -340,6 +342,12 @@ impl SessionController {
             events_tx.clone(),
         );
 
+        let scheduler_job = crate::scheduler::SchedulerJobInfo::from_env().or_else(|| {
+            alloc_rx
+                .borrow()
+                .job_id
+                .map(crate::scheduler::SchedulerJobInfo::for_slurm_job)
+        });
         let ctrl = Self {
             coord,
             state: shared,
@@ -352,6 +360,7 @@ impl SessionController {
             show_system_threads: std::sync::atomic::AtomicBool::new(false),
             thread_scope: std::sync::Mutex::new(None),
             launch_opts: Mutex::new(LaunchOptions::default()),
+            scheduler_job,
         };
 
         let initial_mem_threshold = opts.mem_threshold.clone();
@@ -1304,6 +1313,10 @@ impl SessionController {
         self.launch_opts.lock().unwrap().clone()
     }
 
+    pub fn scheduler_job(&self) -> Option<crate::scheduler::SchedulerJobInfo> {
+        self.scheduler_job.clone()
+    }
+
     /// Arms or disarms the per-node pre-OOM memory threshold monitor across all ranks (`WI-081`).
     pub async fn set_mem_threshold(&self, threshold: Option<mpidbg_protocol::MemThresholdWire>) {
         self.launch_opts.lock().unwrap().mem_threshold = threshold.clone();
@@ -1865,6 +1878,7 @@ impl SessionController {
             show_system_threads: std::sync::atomic::AtomicBool::new(false),
             thread_scope: std::sync::Mutex::new(None),
             launch_opts: Mutex::new(LaunchOptions::default()),
+            scheduler_job: None,
         }
     }
 

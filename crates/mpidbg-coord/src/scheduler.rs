@@ -6,8 +6,133 @@
 //! Torque) is here: `qstat -f <job>` or, inside the job, `$PBS_NODEFILE`.
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::env;
 use tokio::process::Command;
+
+/// Batch-scheduler job metadata recorded in session banners, logbooks, and offline reports (`WI-030`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulerJobInfo {
+    /// `"PBS"` or `"Slurm"`.
+    pub scheduler: String,
+    pub job_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nodefile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_name: Option<String>,
+}
+
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+impl SchedulerJobInfo {
+    /// Reads PBS or Slurm job metadata from the current process environment.
+    pub fn from_env() -> Option<Self> {
+        Self::from_lookup(|k| env::var(k).ok())
+    }
+
+    /// Reads PBS (`PBS_JOBID`, `PBS_QUEUE`, `PBS_NODEFILE`, `PBS_JOBNAME`) or Slurm
+    /// (`SLURM_JOB_ID`, `SLURM_JOB_PARTITION`, `SLURM_JOB_NAME`) metadata using `get`.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        if let Some(job_id) = non_empty(get("PBS_JOBID")) {
+            return Some(Self {
+                scheduler: "PBS".into(),
+                job_id,
+                queue: non_empty(get("PBS_QUEUE")),
+                nodefile: non_empty(get("PBS_NODEFILE")),
+                job_name: non_empty(get("PBS_JOBNAME")),
+            });
+        }
+        if let Some(job_id) = non_empty(get("SLURM_JOB_ID")) {
+            return Some(Self {
+                scheduler: "Slurm".into(),
+                job_id,
+                queue: non_empty(get("SLURM_JOB_PARTITION")),
+                nodefile: None,
+                job_name: non_empty(get("SLURM_JOB_NAME")),
+            });
+        }
+        None
+    }
+
+    /// Constructs PBS job metadata for `job_id`, enriching from matching env vars when inside it.
+    pub fn for_pbs_job(job_id: &str) -> Self {
+        Self::for_pbs_job_with_lookup(job_id, |k| env::var(k).ok())
+    }
+
+    pub fn for_pbs_job_with_lookup(job_id: &str, get: impl Fn(&str) -> Option<String>) -> Self {
+        let same =
+            non_empty(get("PBS_JOBID")).is_some_and(|v| pbs_job_key(&v) == pbs_job_key(job_id));
+        Self {
+            scheduler: "PBS".into(),
+            job_id: job_id.trim().to_string(),
+            queue: if same {
+                non_empty(get("PBS_QUEUE"))
+            } else {
+                None
+            },
+            nodefile: if same {
+                non_empty(get("PBS_NODEFILE"))
+            } else {
+                None
+            },
+            job_name: if same {
+                non_empty(get("PBS_JOBNAME"))
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Constructs Slurm job metadata for `job_id`, enriching from matching env vars when inside it.
+    pub fn for_slurm_job(job_id: u64) -> Self {
+        Self::for_slurm_job_with_lookup(job_id, |k| env::var(k).ok())
+    }
+
+    pub fn for_slurm_job_with_lookup(job_id: u64, get: impl Fn(&str) -> Option<String>) -> Self {
+        let id_str = job_id.to_string();
+        let same = non_empty(get("SLURM_JOB_ID")).is_some_and(|v| v == id_str);
+        Self {
+            scheduler: "Slurm".into(),
+            job_id: id_str,
+            queue: if same {
+                non_empty(get("SLURM_JOB_PARTITION"))
+            } else {
+                None
+            },
+            nodefile: None,
+            job_name: if same {
+                non_empty(get("SLURM_JOB_NAME"))
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Short human-readable summary for session banners and reports.
+    pub fn summary(&self) -> String {
+        let mut s = format!("{} job {}", self.scheduler, self.job_id);
+        let mut extra = Vec::new();
+        if let Some(q) = &self.queue {
+            let label = if self.scheduler == "Slurm" {
+                "partition"
+            } else {
+                "queue"
+            };
+            extra.push(format!("{label} {q}"));
+        }
+        if let Some(name) = &self.job_name {
+            extra.push(format!("name {name}"));
+        }
+        if !extra.is_empty() {
+            s.push_str(&format!(" ({})", extra.join(", ")));
+        }
+        s
+    }
+}
 
 /// The part of a PBS job id that identifies the job: `1234.server` and `1234` are the same job, `1234[5].server` is
 /// element 5 of array job 1234. `$PBS_JOBID` in a rank's environment carries the full `1234.server` form.
@@ -143,5 +268,43 @@ mod tests {
             parse_qstat_exec_host("Job Id: 1.s\n    job_state = Q\n"),
             None
         );
+    }
+
+    #[test]
+    fn scheduler_job_info_reads_pbs_and_slurm_env() {
+        let pbs = SchedulerJobInfo::from_lookup(|k| match k {
+            "PBS_JOBID" => Some("1234.pbs-srv".into()),
+            "PBS_QUEUE" => Some("workq".into()),
+            "PBS_NODEFILE" => Some("/var/spool/pbs/aux/1234".into()),
+            "PBS_JOBNAME" => Some("solver".into()),
+            _ => None,
+        })
+        .expect("PBS job info");
+        assert_eq!(pbs.scheduler, "PBS");
+        assert_eq!(pbs.job_id, "1234.pbs-srv");
+        assert_eq!(pbs.queue.as_deref(), Some("workq"));
+        assert_eq!(pbs.nodefile.as_deref(), Some("/var/spool/pbs/aux/1234"));
+        assert_eq!(
+            pbs.summary(),
+            "PBS job 1234.pbs-srv (queue workq, name solver)"
+        );
+
+        let slurm = SchedulerJobInfo::from_lookup(|k| match k {
+            "SLURM_JOB_ID" => Some("98765".into()),
+            "SLURM_JOB_PARTITION" => Some("compute".into()),
+            _ => None,
+        })
+        .expect("Slurm job info");
+        assert_eq!(slurm.scheduler, "Slurm");
+        assert_eq!(slurm.summary(), "Slurm job 98765 (partition compute)");
+        assert_eq!(SchedulerJobInfo::from_lookup(|_| None), None);
+
+        let other = SchedulerJobInfo::for_pbs_job_with_lookup("555", |k| match k {
+            "PBS_JOBID" => Some("1234.pbs-srv".into()),
+            "PBS_QUEUE" => Some("workq".into()),
+            _ => None,
+        });
+        assert_eq!(other.job_id, "555");
+        assert_eq!(other.queue, None);
     }
 }

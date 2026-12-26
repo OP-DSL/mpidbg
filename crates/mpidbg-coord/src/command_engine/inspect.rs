@@ -566,9 +566,13 @@ fn collapse_var_buckets(buckets: Vec<(RankSet, AggregatedPayload)>) -> Vec<Colla
 }
 
 pub(super) fn format_session_banner(sess: &SessionController, prefix: &str) -> String {
+    let sched = sess
+        .scheduler_job()
+        .map(|j| format!(", {}", j.summary()))
+        .unwrap_or_default();
     sess.with_psets(|ps| {
         format!(
-            "{prefix}: ranks={} ({} total) across {} node(s), stopped={}, focused={}",
+            "{prefix}: ranks={} ({} total) across {} node(s), stopped={}, focused={}{sched}",
             format_rank_ranges(ps.all()),
             ps.world_size(),
             sess.coordinator().registered_nodes().len(),
@@ -651,10 +655,14 @@ pub(super) fn format_stop_summary(sess: &SessionController, target: &RankSet) ->
 
 pub(super) fn format_ranks_overview(sess: &SessionController) -> String {
     let exited = sess.exited_ranks();
+    let sched = sess
+        .scheduler_job()
+        .map(|j| format!(" | Job: {}", j.summary()))
+        .unwrap_or_default();
     let header = sess.with_psets(|ps| {
         let (fname, fset) = ps.focused();
         format!(
-            "Nodes: {} | World: {} | Focus: {fname} {} | Stopped: {} | Running: {} | Faulting: {} | Exited: {}",
+            "Nodes: {} | World: {} | Focus: {fname} {} | Stopped: {} | Running: {} | Faulting: {} | Exited: {}{sched}",
             sess.coordinator().registered_nodes().len(),
             ps.world_size(),
             format_rank_ranges(fset),
