@@ -258,10 +258,11 @@ fn step_rt_sigreturn_aarch64(
     mut read_u64: impl FnMut(u64) -> Option<u64>,
 ) -> Option<Aarch64UnwindRegs> {
     // Kernel ABI: `struct rt_sigframe { siginfo_t info; ucontext_t uc; }` lives at `sp`.
-    let mcontext_off =
-        std::mem::size_of::<libc::siginfo_t>() + std::mem::offset_of!(libc::ucontext_t, uc_mcontext);
+    let mcontext_off = std::mem::size_of::<libc::siginfo_t>()
+        + std::mem::offset_of!(libc::ucontext_t, uc_mcontext);
     let mcontext_base = sp.checked_add(mcontext_off as u64)?;
-    let regs_base = mcontext_base.checked_add(std::mem::offset_of!(libc::mcontext_t, regs) as u64)?;
+    let regs_base =
+        mcontext_base.checked_add(std::mem::offset_of!(libc::mcontext_t, regs) as u64)?;
     let sp_addr = mcontext_base.checked_add(std::mem::offset_of!(libc::mcontext_t, sp) as u64)?;
     let pc_addr = mcontext_base.checked_add(std::mem::offset_of!(libc::mcontext_t, pc) as u64)?;
 
@@ -401,8 +402,7 @@ pub fn sample_process_stack_opts(
                 fullname: None,
                 line: None,
             });
-            step_frame_pointer_aarch64(&cur_regs, read_u64)
-                .or_else(|| leaf_lr_fallback(&cur_regs))
+            step_frame_pointer_aarch64(&cur_regs, read_u64).or_else(|| leaf_lr_fallback(&cur_regs))
         };
 
         let Some(nr) = next_regs else {

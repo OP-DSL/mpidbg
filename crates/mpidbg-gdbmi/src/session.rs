@@ -1491,9 +1491,7 @@ mod tests {
             Some("SIGSEGV".into())
         );
         assert_eq!(
-            parse_core_terminated_signal(
-                "Program terminated with signal SIGABRT, Aborted.\n"
-            ),
+            parse_core_terminated_signal("Program terminated with signal SIGABRT, Aborted.\n"),
             Some("SIGABRT".into())
         );
         assert_eq!(

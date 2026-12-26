@@ -407,11 +407,17 @@ pub struct NodeRankManager {
 /// (Linux `x86_64` and Linux `aarch64`), unless `MPIDBG_FORCE_GDB_STACKS=1` forces the GDB
 /// fallback path (`WI-090`).
 fn fast_unwinder_available() -> bool {
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     {
         std::env::var_os("MPIDBG_FORCE_GDB_STACKS").is_none()
     }
-    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    #[cfg(not(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
     {
         false
     }

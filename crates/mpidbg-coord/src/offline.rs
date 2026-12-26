@@ -1018,9 +1018,12 @@ pub async fn run_offline(
                 format_rank_ranges(&live)
             );
             if live.len() >= 2 {
-                if let Ok(div_rep) =
-                    crate::command_engine::analyze_why_diverged_structured(&sess, &live, Some(&tree))
-                        .await
+                if let Ok(div_rep) = crate::command_engine::analyze_why_diverged_structured(
+                    &sess,
+                    &live,
+                    Some(&tree),
+                )
+                .await
                 {
                     rc.details.extend(div_rep.text.lines().map(String::from));
                     rc.divergence = Some(div_rep);

@@ -2869,8 +2869,7 @@ mod lld_layout_tests {
         use std::io::{BufRead, BufReader};
         use std::process::{Command, Stdio};
 
-        let dir =
-            std::env::temp_dir().join(format!("mpidbg-aarch64-cfi-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mpidbg-aarch64-cfi-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let src = dir.join("cfi_test.c");
@@ -2982,9 +2981,8 @@ int main(int argc, char **argv) {
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(150));
 
-        let sig_frames =
-            crate::ptrace_aarch64::sample_process_stack(child_sig.id(), 32, &cache)
-                .expect("sample signal stack");
+        let sig_frames = crate::ptrace_aarch64::sample_process_stack(child_sig.id(), 32, &cache)
+            .expect("sample signal stack");
         let sig_names: Vec<&str> = sig_frames.iter().map(|f| f.func.as_str()).collect();
         let _ = child_sig.kill();
         let _ = child_sig.wait();

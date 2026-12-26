@@ -212,7 +212,8 @@ impl NodeRankManager {
                         .filter(|m| {
                             is_unpinned(m)
                                 && m.gdb.as_ref().is_some_and(|g| Arc::strong_count(g) <= 2)
-                                && (m.core_path.is_some() || read_proc_state_char(m.pid) == Some('t'))
+                                && (m.core_path.is_some()
+                                    || read_proc_state_char(m.pid) == Some('t'))
                         })
                         .min_by_key(|m| m.last_gdb_use)
                         .map(|m| (m.rank, m.pid, m.core_path.is_some()));
@@ -598,10 +599,7 @@ impl NodeRankManager {
                 Err(e) => {
                     let _ = gdb.shutdown().await;
                     return Err(e).with_context(|| {
-                        format!(
-                            "failed opening core file {} for rank {rank}",
-                            cp.display()
-                        )
+                        format!("failed opening core file {} for rank {rank}", cp.display())
                     });
                 }
             };
@@ -639,7 +637,8 @@ impl NodeRankManager {
             return Ok(gdb_arc);
         }
         if let Some(port) = rr_port {
-            let exe = (exe_path.as_os_str() != "-" && exe_path.is_file()).then_some(exe_path.as_path());
+            let exe =
+                (exe_path.as_os_str() != "-" && exe_path.is_file()).then_some(exe_path.as_path());
             if let Err(e) = gdb.connect_rr(port, exe).await {
                 let _ = gdb.shutdown().await;
                 return Err(e).with_context(|| {

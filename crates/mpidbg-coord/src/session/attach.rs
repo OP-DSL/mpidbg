@@ -324,7 +324,10 @@ impl SessionController {
         cfg: TreeConfig,
     ) -> Result<Self> {
         if !exe.is_file() {
-            bail!("Executable `{}` does not exist or is not a file", exe.display());
+            bail!(
+                "Executable `{}` does not exist or is not a file",
+                exe.display()
+            );
         }
         let exe_abs = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
         let rank_cores = discover_core_files(cores)?;
@@ -334,7 +337,7 @@ impl SessionController {
         let bind_ip = resolve_cluster_host_ip(&host);
         let coord = Arc::new(TreeCoordinator::bind(&format!("{bind_ip}:0"), cfg).await?);
         let coord_addr_str = coord.listen_addr().to_string();
-        let auth_token_hex = encode_auth_token(coord.auth_token());
+        let auth_token_hex = encode_auth_token(&coord.auth_token());
         let unsol_rx = coord.subscribe_events();
 
         let mut cmd = Command::new(daemon_bin);
@@ -350,7 +353,9 @@ impl SessionController {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("Failed spawning `{}` --core-session", daemon_bin.display()))?;
+            .with_context(|| {
+                format!("Failed spawning `{}` --core-session", daemon_bin.display())
+            })?;
 
         let stderr_tail = Arc::new(Mutex::new(Vec::<String>::new()));
         if let Some(stderr) = child.stderr.take() {
@@ -370,7 +375,7 @@ impl SessionController {
         let startup_timeout = env_duration_secs("MPIDBG_STARTUP_TIMEOUT", 60);
         let deadline = tokio::time::Instant::now() + startup_timeout;
         loop {
-            if coord.reachable_ranks().len() >= expected_ranks {
+            if coord.reachable_ranks().len() >= expected_ranks as u64 {
                 break;
             }
             if let Ok(Some(status)) = child.try_wait() {
@@ -662,8 +667,7 @@ mod core_discovery_tests {
 
     #[test]
     fn validates_elf_core_header_and_discovers_ranks() {
-        let dir =
-            std::env::temp_dir().join(format!("mpidbg-core-disc-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mpidbg-core-disc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -696,7 +700,10 @@ mod core_discovery_tests {
         write_fake_elf(&sparse.join("app-rank-7.core"), 4, true);
         write_fake_elf(&sparse.join("app-rank-2.core"), 4, true);
         let sparse_found = discover_core_files(&[sparse]).expect("discover sparse");
-        assert_eq!(sparse_found.iter().map(|(r, _)| *r).collect::<Vec<_>>(), vec![2, 7]);
+        assert_eq!(
+            sparse_found.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            vec![2, 7]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
