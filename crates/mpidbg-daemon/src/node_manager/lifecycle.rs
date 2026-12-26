@@ -665,27 +665,41 @@ impl NodeRankManager {
     /// them one after another per node dominated every first command at scale. Concurrency is
     /// `MPIDBG_GDB_ATTACH_PAR` (default: the CPUs available to the daemon, clamped to 4..=16). Failures are left for the per-rank call to report.
     pub(super) async fn cleanup_and_shutdown(&self, detach_cleanly: bool) {
-        let entries: Vec<(u32, bool, Option<Arc<GdbSession>>, bool, bool)> = {
+        struct ShutdownEntry {
+            pid: u32,
+            was_paused_sigstop: bool,
+            gdb: Option<Arc<GdbSession>>,
+            is_rr: bool,
+            is_core: bool,
+        }
+        let entries: Vec<ShutdownEntry> = {
             let mut guard = self.ranks.lock().await;
             guard
                 .values_mut()
                 .map(|mr| {
-                    let g = mr.gdb.take();
-                    let p = mr.paused_sigstop;
+                    let gdb = mr.gdb.take();
+                    let was_paused_sigstop = mr.paused_sigstop;
                     mr.paused_sigstop = false;
                     mr.exited = true;
-                    (
-                        mr.pid,
-                        p,
-                        g,
-                        mr.rr_port.is_some(),
-                        mr.core_path.is_some() || mr.pid == 0,
-                    )
+                    ShutdownEntry {
+                        pid: mr.pid,
+                        was_paused_sigstop,
+                        gdb,
+                        is_rr: mr.rr_port.is_some(),
+                        is_core: mr.core_path.is_some() || mr.pid == 0,
+                    }
                 })
                 .collect()
         };
 
-        for (pid, was_paused_sigstop, maybe_gdb, is_rr, is_core) in entries {
+        for ShutdownEntry {
+            pid,
+            was_paused_sigstop,
+            gdb: maybe_gdb,
+            is_rr,
+            is_core,
+        } in entries
+        {
             if is_core {
                 // CRITICAL: never call `libc::kill(0, ...)` (which signals the whole process group)
                 // or `target-detach` on a core-file session.

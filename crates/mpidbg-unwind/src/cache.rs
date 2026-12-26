@@ -179,7 +179,11 @@ impl CachedElfModule {
                 continue;
             }
             if let Ok(name) = sym.name() {
-                if !name.is_empty() && !name.starts_with(".annobin") && !name.starts_with(".L") {
+                if !name.is_empty()
+                    && !name.starts_with(".annobin")
+                    && !name.starts_with(".L")
+                    && !is_aarch64_mapping_symbol(name)
+                {
                     symbols.push(SymEntry {
                         start_svma: sym.address(),
                         size: sym.size(),
@@ -736,6 +740,16 @@ pub(crate) fn strip_pac_aarch64(addr: u64, pac_insn_mask: u64) -> u64 {
 /// Linux AArch64 48-bit user virtual address range (`libc`, `ld.so`, and stacks map around `0xffff_xxxx_xxxx`).
 pub(crate) fn is_canonical_user_addr_aarch64(addr: u64) -> bool {
     (0x1000..=0x000f_ffff_ffff_ffff).contains(&addr)
+}
+
+/// Filters ARM/AArch64 ELF mapping symbols (`$x`, `$d`, `$t`, `$a` and `$x.N`, ...) so they
+/// never shadow real function symbols during address lookup.
+fn is_aarch64_mapping_symbol(name: &str) -> bool {
+    matches!(name, "$x" | "$d" | "$t" | "$a")
+        || name.starts_with("$x.")
+        || name.starts_with("$d.")
+        || name.starts_with("$t.")
+        || name.starts_with("$a.")
 }
 
 fn eval_row_registers_x86_64<F>(
@@ -2997,10 +3011,23 @@ int main(int argc, char **argv) {
         let _ = child.kill();
         let _ = child.wait();
         for expected in ["leaf_pause", "middle_fn", "outer_fn", "main"] {
-            assert!(
-                names.contains(&expected),
-                "expected `{expected}` in aarch64 CFI stack, got: {names:?}"
-            );
+            if !names.contains(&expected) {
+                let dis = Command::new("objdump")
+                    .args(["-d", "-C"])
+                    .arg(&bin)
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                let wf = Command::new("readelf")
+                    .args(["-wf"])
+                    .arg(&bin)
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                panic!(
+                    "expected `{expected}` in aarch64 CFI stack, got: {names:?}\nframes={frames:#?}\n--- objdump ---\n{dis}\n--- readelf -wf ---\n{wf}"
+                );
+            }
         }
 
         // 2. Unwind across `__kernel_rt_sigreturn`.

@@ -850,9 +850,8 @@ impl GdbSession {
             }
             return Err(e);
         }
-        let cli_cmd = format!("core-file {}", escape_mi_string(&core.to_string_lossy()));
-        let mi_cmd = format!("-interpreter-exec console {}", escape_mi_string(&cli_cmd));
-        if let Err(e) = self.raw_cmd_timeout(&mi_cmd, timeout).await {
+        let cmd = format!("-target-select core {}", escape_gdb_unquoted_path(core));
+        if let Err(e) = self.raw_cmd_timeout(&cmd, timeout).await {
             if matches!(e, GdbError::Timeout { .. }) {
                 self.force_kill().await;
             }
@@ -1496,6 +1495,19 @@ mod tests {
             None
         );
     }
+}
+
+/// Escapes a filesystem path for GDB commands that do not strip surrounding quotes
+/// (such as `-target-select core <path>`).
+fn escape_gdb_unquoted_path(path: &Path) -> String {
+    let mut out = String::new();
+    for ch in path.to_string_lossy().chars() {
+        if matches!(ch, ' ' | '\t' | '\\' | '"' | '\'') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// Extracts the terminating signal name (e.g. `"SIGSEGV"`) from GDB's core-load console output.
