@@ -1246,17 +1246,17 @@ mod tests {
         assert_eq!(inspect::format_value_with_spec("10", 't'), "0b1010");
         assert_eq!(inspect::format_value_with_spec("65", 'c'), "65 'A'");
         assert_eq!(inspect::format_value_with_spec("0xff", 'd'), "255");
-        assert_eq!(
-            inspect::format_value_with_spec("{a = 1}", 'x'),
-            "{a = 1}"
-        );
+        assert_eq!(inspect::format_value_with_spec("{a = 1}", 'x'), "{a = 1}");
 
         let bytes = [1u32, 2, 0xdead_beef, 4]
             .into_iter()
             .flat_map(|v| v.to_le_bytes())
             .collect::<Vec<_>>();
         let hex = inspect::format_examined_bytes(&bytes, 4, ExamineFormat::Hex, ExamineUnit::Word);
-        assert_eq!(hex, "  +0000: 0x00000001  0x00000002  0xdeadbeef  0x00000004");
+        assert_eq!(
+            hex,
+            "  +0000: 0x00000001  0x00000002  0xdeadbeef  0x00000004"
+        );
         let dec =
             inspect::format_examined_bytes(&bytes, 2, ExamineFormat::Signed, ExamineUnit::Word);
         assert_eq!(dec, "  +0000: 1  2");

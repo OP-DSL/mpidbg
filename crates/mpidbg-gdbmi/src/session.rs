@@ -1118,7 +1118,10 @@ impl GdbSession {
     /// return the confirmed new value.
     pub async fn assign_variable(&self, lhs: &str, rhs: &str) -> Result<String, GdbError> {
         let console_cmd = format!("set variable {lhs} = {rhs}");
-        let mi_cmd = format!("-interpreter-exec console {}", escape_mi_string(&console_cmd));
+        let mi_cmd = format!(
+            "-interpreter-exec console {}",
+            escape_mi_string(&console_cmd)
+        );
         let _ = self.raw_cmd(&mi_cmd).await?;
         self.evaluate_expression_compat(lhs).await
     }

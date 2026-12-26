@@ -627,7 +627,8 @@ fn read_python(pid: u32, tid: u32) -> (Option<PyGroups>, Option<String>) {
     let Some((rt, _)) = resolve_symbol(&maps, &modules, "_PyRuntime") else {
         return (None, None);
     };
-    let (Some(layout), notice) = resolve_layout_with_notice(&mem, ver, rt) else {
+    let (layout, notice) = resolve_layout_with_notice(&mem, ver, rt);
+    let Some(layout) = layout else {
         return (None, notice);
     };
     (walk_python_frames(&mem, rt, tid, &layout), None)

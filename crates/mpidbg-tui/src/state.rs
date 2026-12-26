@@ -908,7 +908,11 @@ impl TuiAppState {
             Action::Next => UiAction::ExecuteCommand("next".into()),
             Action::Step => UiAction::ExecuteCommand("step".into()),
             Action::Finish => UiAction::ExecuteCommand("finish".into()),
-            Action::Outliers | Action::Compare | Action::Stats | Action::PtrInfo | Action::Watch => {
+            Action::Outliers
+            | Action::Compare
+            | Action::Stats
+            | Action::PtrInfo
+            | Action::Watch => {
                 // Locals-pane commands act on the selected variable.
                 let Some(cv) = self.focused_locals().get(self.selected_local_idx).cloned() else {
                     return UiAction::None;
