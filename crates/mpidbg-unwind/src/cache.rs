@@ -254,7 +254,13 @@ impl CachedElfModule {
         // 4. Load `.eh_frame` + `.eh_frame_hdr` binary-search table (present even in stripped `.so`s!)
         let eh_frame = if let Some(eh_sec) = obj.section_by_name(".eh_frame") {
             if let Ok(cow) = eh_sec.uncompressed_data() {
-                let slice: Arc<[u8]> = Arc::from(cow.as_ref());
+                let slice: Arc<[u8]> = if is_aarch64 {
+                    let mut buf = cow.into_owned();
+                    sanitize_aarch64_eh_frame_pac_ops(&mut buf, endian, addr_size);
+                    Arc::from(buf)
+                } else {
+                    Arc::from(cow.as_ref())
+                };
                 let mut eh = EhFrame::from(EndianArcSlice::new(slice, endian));
                 eh.set_address_size(addr_size);
                 let mut bases = BaseAddresses::default().set_eh_frame(eh_sec.address());
@@ -750,6 +756,295 @@ fn is_aarch64_mapping_symbol(name: &str) -> bool {
         || name.starts_with("$d.")
         || name.starts_with("$t.")
         || name.starts_with("$a.")
+}
+
+/// Replaces AArch64 PAC CFI opcodes `DW_CFA_AARCH64_negate_ra_state` (`0x2d`) and
+/// `DW_CFA_AARCH64_negate_ra_state_with_pc` (`0x2c`) with `DW_CFA_nop` (`0x00`) strictly inside
+/// `.eh_frame` CIE/FDE instruction streams so `gimli` 0.34.1 evaluates PAC-hardened AArch64 FDEs
+/// without `UnknownCallFrameInstruction(DwCfa(45))`. All byte offsets are preserved verbatim.
+pub(crate) fn sanitize_aarch64_eh_frame_pac_ops(
+    bytes: &mut [u8],
+    endian: RunTimeEndian,
+    addr_size: u8,
+) {
+    #[derive(Clone, Copy)]
+    struct CieMeta {
+        has_z: bool,
+        fde_ptr_enc: u8,
+    }
+
+    let read_u32 = |b: &[u8], off: usize| -> Option<u32> {
+        let arr: [u8; 4] = b.get(off..off + 4)?.try_into().ok()?;
+        Some(match endian {
+            RunTimeEndian::Little => u32::from_le_bytes(arr),
+            RunTimeEndian::Big => u32::from_be_bytes(arr),
+        })
+    };
+    let read_u64 = |b: &[u8], off: usize| -> Option<u64> {
+        let arr: [u8; 8] = b.get(off..off + 8)?.try_into().ok()?;
+        Some(match endian {
+            RunTimeEndian::Little => u64::from_le_bytes(arr),
+            RunTimeEndian::Big => u64::from_be_bytes(arr),
+        })
+    };
+
+    let mut cies: HashMap<usize, CieMeta> = HashMap::new();
+    let mut off = 0usize;
+    while off + 4 <= bytes.len() {
+        let record_start = off;
+        let Some(len32) = read_u32(bytes, off) else {
+            break;
+        };
+        if len32 == 0 {
+            break;
+        }
+        let (body_start, record_end) = if len32 == u32::MAX {
+            let Some(len64) = read_u64(bytes, off + 4) else {
+                break;
+            };
+            let bs = off + 12;
+            let Some(re) = (len64 as usize).checked_add(bs) else {
+                break;
+            };
+            (bs, re)
+        } else {
+            let bs = off + 4;
+            let Some(re) = (len32 as usize).checked_add(bs) else {
+                break;
+            };
+            (bs, re)
+        };
+        if record_end > bytes.len() || body_start + 4 > record_end {
+            break;
+        }
+        let Some(cie_id) = read_u32(bytes, body_start) else {
+            break;
+        };
+        let mut cur = body_start + 4;
+
+        if cie_id == 0 {
+            // CIE record.
+            let Some(&version) = bytes.get(cur) else {
+                break;
+            };
+            cur += 1;
+            let aug_start = cur;
+            let Some(nul_rel) = bytes[cur..record_end].iter().position(|&b| b == 0) else {
+                off = record_end;
+                continue;
+            };
+            let aug_end = cur + nul_rel;
+            cur = aug_end + 1;
+            if version >= 4 {
+                cur = cur.saturating_add(2); // address_size + segment_selector_size
+            }
+            let Some(c1) = skip_uleb128(&bytes[..record_end], cur) else {
+                off = record_end;
+                continue;
+            };
+            let Some(c2) = skip_uleb128(&bytes[..record_end], c1) else {
+                // data_alignment_factor is SLEB128 (same continuation-bit framing as ULEB128).
+                off = record_end;
+                continue;
+            };
+            cur = if version == 1 {
+                c2.saturating_add(1)
+            } else if let Some(c3) = skip_uleb128(&bytes[..record_end], c2) {
+                c3
+            } else {
+                off = record_end;
+                continue;
+            };
+
+            let mut meta = CieMeta {
+                has_z: false,
+                fde_ptr_enc: 0x00, // DW_EH_PE_absptr
+            };
+            if aug_start < aug_end && bytes[aug_start] == b'z' {
+                meta.has_z = true;
+                if let Some((aug_len, after_len)) = read_uleb128(&bytes[..record_end], cur) {
+                    let aug_data_end = after_len.saturating_add(aug_len as usize).min(record_end);
+                    let mut p = after_len;
+                    for ch_idx in (aug_start + 1)..aug_end {
+                        match bytes[ch_idx] {
+                            b'L' => p = p.saturating_add(1),
+                            b'P' => {
+                                let Some(&enc) = bytes.get(p) else {
+                                    break;
+                                };
+                                p = skip_encoded_ptr(&bytes[..aug_data_end], p + 1, enc, addr_size)
+                                    .unwrap_or(aug_data_end);
+                            }
+                            b'R' => {
+                                if let Some(&enc) = bytes.get(p) {
+                                    meta.fde_ptr_enc = enc;
+                                }
+                                p = p.saturating_add(1);
+                            }
+                            b'S' | b'B' | b'G' => {}
+                            _ => {}
+                        }
+                    }
+                    cur = aug_data_end;
+                } else {
+                    off = record_end;
+                    continue;
+                }
+            }
+            cies.insert(record_start, meta);
+            if cur < record_end {
+                sanitize_cfi_instructions(&mut bytes[cur..record_end], addr_size);
+            }
+        } else {
+            // FDE record: `cie_id` is the backward byte offset from `body_start` to its CIE.
+            let Some(cie_start) = body_start.checked_sub(cie_id as usize) else {
+                off = record_end;
+                continue;
+            };
+            let Some(&meta) = cies.get(&cie_start) else {
+                off = record_end;
+                continue;
+            };
+            let Some(after_loc) =
+                skip_encoded_ptr(&bytes[..record_end], cur, meta.fde_ptr_enc, addr_size)
+            else {
+                off = record_end;
+                continue;
+            };
+            let Some(after_range) = skip_encoded_ptr(
+                &bytes[..record_end],
+                after_loc,
+                meta.fde_ptr_enc & 0x0f,
+                addr_size,
+            ) else {
+                off = record_end;
+                continue;
+            };
+            cur = after_range;
+            if meta.has_z {
+                let Some((aug_len, after_len)) = read_uleb128(&bytes[..record_end], cur) else {
+                    off = record_end;
+                    continue;
+                };
+                let Some(next) = after_len.checked_add(aug_len as usize) else {
+                    off = record_end;
+                    continue;
+                };
+                cur = next.min(record_end);
+            }
+            if cur < record_end {
+                sanitize_cfi_instructions(&mut bytes[cur..record_end], addr_size);
+            }
+        }
+        off = record_end;
+    }
+}
+
+fn read_uleb128(bytes: &[u8], mut off: usize) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let &b = bytes.get(off)?;
+        off += 1;
+        if shift < 64 {
+            val |= ((b & 0x7f) as u64) << shift;
+        }
+        if (b & 0x80) == 0 {
+            return Some((val, off));
+        }
+        shift = shift.saturating_add(7);
+        if shift > 70 {
+            return None;
+        }
+    }
+}
+
+fn skip_uleb128(bytes: &[u8], off: usize) -> Option<usize> {
+    read_uleb128(bytes, off).map(|(_, next)| next)
+}
+
+fn skip_encoded_ptr(bytes: &[u8], off: usize, enc: u8, addr_size: u8) -> Option<usize> {
+    if enc == 0xff {
+        return Some(off);
+    }
+    let next = match enc & 0x0f {
+        0x00 => off.checked_add(addr_size as usize)?,
+        0x01 | 0x09 => skip_uleb128(bytes, off)?,
+        0x02 | 0x0a => off.checked_add(2)?,
+        0x03 | 0x0b => off.checked_add(4)?,
+        0x04 | 0x0c => off.checked_add(8)?,
+        _ => return None,
+    };
+    (next <= bytes.len()).then_some(next)
+}
+
+fn sanitize_cfi_instructions(insns: &mut [u8], addr_size: u8) {
+    let mut i = 0usize;
+    while i < insns.len() {
+        let op = insns[i];
+        let hi = op >> 6;
+        i += 1;
+        match hi {
+            1 | 3 => {
+                // DW_CFA_advance_loc (1) / DW_CFA_restore (3): 0 operand bytes.
+            }
+            2 => {
+                // DW_CFA_offset (2): 1 ULEB128 operand.
+                let Some(next) = skip_uleb128(insns, i) else {
+                    break;
+                };
+                i = next;
+            }
+            _ => match op {
+                0x00 | 0x0a | 0x0b => {}
+                0x2c | 0x2d => {
+                    // Replace DW_CFA_AARCH64_negate_ra_state[_with_pc] with DW_CFA_nop.
+                    insns[i - 1] = 0x00;
+                }
+                0x01 => i = i.saturating_add(addr_size as usize),
+                0x02 => i = i.saturating_add(1),
+                0x03 => i = i.saturating_add(2),
+                0x04 => i = i.saturating_add(4),
+                0x06 | 0x07 | 0x08 | 0x0d | 0x0e | 0x13 | 0x2e => {
+                    let Some(next) = skip_uleb128(insns, i) else {
+                        break;
+                    };
+                    i = next;
+                }
+                0x05 | 0x09 | 0x0c | 0x11 | 0x12 | 0x14 | 0x15 | 0x2f => {
+                    let Some(n1) = skip_uleb128(insns, i) else {
+                        break;
+                    };
+                    let Some(n2) = skip_uleb128(insns, n1) else {
+                        break;
+                    };
+                    i = n2;
+                }
+                0x0f => {
+                    let Some((len, after)) = read_uleb128(insns, i) else {
+                        break;
+                    };
+                    let Some(next) = after.checked_add(len as usize) else {
+                        break;
+                    };
+                    i = next;
+                }
+                0x10 | 0x16 => {
+                    let Some(n1) = skip_uleb128(insns, i) else {
+                        break;
+                    };
+                    let Some((len, after)) = read_uleb128(insns, n1) else {
+                        break;
+                    };
+                    let Some(next) = after.checked_add(len as usize) else {
+                        break;
+                    };
+                    i = next;
+                }
+                _ => break,
+            },
+        }
+    }
 }
 
 fn eval_row_registers_x86_64<F>(
@@ -3077,5 +3372,76 @@ int main(int argc, char **argv) {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizes_aarch64_negate_ra_state_without_corrupting_operands() {
+        // Minimal little-endian .eh_frame with 1 CIE (zR, fde_ptr_enc = udata4 = 0x03) + 1 FDE:
+        // - FDE initial_location intentionally contains byte `0x2d` (`0x0000_102d`).
+        // - FDE instructions:
+        //   * DW_CFA_advance_loc 4 (0x44)
+        //   * DW_CFA_AARCH64_negate_ra_state (0x2d) -> must become 0x00
+        //   * DW_CFA_def_cfa_offset 45 (0x0e, 0x2d) -> operand 0x2d must stay 0x2d!
+        //   * DW_CFA_offset r30, 4 (0x9e, 0x04)
+        let mut buf: Vec<u8> = Vec::new();
+        // CIE body: id(4) ver(1) "zR\0"(3) code_align(1) data_align(1) ra(1) aug_len(1) R=0x03(1) def_cfa sp,0(3)
+        let cie_body: [u8; 16] = [
+            0, 0, 0, 0, // cie_id = 0
+            1, // version = 1
+            b'z', b'R', 0, // augmentation = "zR"
+            1, // code_align = 1
+            0x78, // data_align = -8 (SLEB128)
+            30, // ra_reg = x30
+            1, // aug_len = 1
+            0x03, // fde_ptr_enc = DW_EH_PE_udata4
+            0x0c, 31, 0, // DW_CFA_def_cfa r31, 0
+        ];
+        buf.extend_from_slice(&(cie_body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&cie_body);
+
+        // FDE at offset 20; body_start = 24, so cie_id = 24 - 0 = 24.
+        let mut fde_body: Vec<u8> = Vec::new();
+        fde_body.extend_from_slice(&24u32.to_le_bytes());
+        let init_loc_off_in_buf = buf.len() + 4 + fde_body.len();
+        fde_body.extend_from_slice(&0x0000_102du32.to_le_bytes()); // initial_location with 0x2d!
+        fde_body.extend_from_slice(&0x0000_0040u32.to_le_bytes()); // address_range
+        fde_body.push(0); // FDE aug_len = 0
+        let insn_negate_off_in_buf = buf.len() + 4 + fde_body.len() + 1;
+        let def_cfa_operand_off_in_buf = buf.len() + 4 + fde_body.len() + 3;
+        fde_body.extend_from_slice(&[
+            0x44, // DW_CFA_advance_loc 4
+            0x2d, // DW_CFA_AARCH64_negate_ra_state -> becomes 0x00
+            0x0e, 0x2d, // DW_CFA_def_cfa_offset 45 -> operand 0x2d preserved!
+            0x9e, 0x04, // DW_CFA_offset r30, 4 (cfa - 32)
+            0x00, 0x00,
+        ]);
+        buf.extend_from_slice(&(fde_body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&fde_body);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // terminator
+
+        sanitize_aarch64_eh_frame_pac_ops(&mut buf, RunTimeEndian::Little, 8);
+
+        assert_eq!(buf[init_loc_off_in_buf], 0x2d, "initial_location untouched");
+        assert_eq!(buf[insn_negate_off_in_buf], 0x00, "0x2d rewritten to nop");
+        assert_eq!(
+            buf[def_cfa_operand_off_in_buf], 0x2d,
+            "operand 0x2d preserved"
+        );
+
+        let mut eh = EhFrame::from(EndianArcSlice::new(Arc::from(buf), RunTimeEndian::Little));
+        eh.set_address_size(8);
+        let bases = BaseAddresses::default().set_eh_frame(0);
+        let mut uctx = UnwindContext::new();
+        let row = eh
+            .unwind_info_for_address(&bases, &mut uctx, 0x1035, EhFrame::cie_from_offset)
+            .expect("sanitized .eh_frame must unwind cleanly in gimli 0.34.1");
+        assert_eq!(
+            *row.cfa(),
+            CfaRule::RegisterAndOffset {
+                register: Register(31),
+                offset: 45,
+            }
+        );
+        assert_eq!(row.register(Register(30)), Some(RegisterRule::Offset(-32)));
     }
 }
