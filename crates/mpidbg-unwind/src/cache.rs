@@ -112,6 +112,35 @@ impl X86_64UnwindRegs {
     }
 }
 
+/// AArch64 register state `[x0..=x30, sp]` indexed by DWARF register numbers `0..=31`, plus `pc`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Aarch64UnwindRegs {
+    pub regs: [Option<u64>; 32],
+    pub pc: Option<u64>,
+}
+
+impl Aarch64UnwindRegs {
+    pub const X29: usize = 29;
+    pub const X30: usize = 30;
+    pub const SP: usize = 31;
+
+    pub fn pc(&self) -> Option<u64> {
+        self.pc
+    }
+
+    pub fn sp(&self) -> Option<u64> {
+        self.regs[Self::SP]
+    }
+
+    pub fn fp(&self) -> Option<u64> {
+        self.regs[Self::X29]
+    }
+
+    pub fn lr(&self) -> Option<u64> {
+        self.regs[Self::X30]
+    }
+}
+
 impl CachedElfModule {
     pub fn load(path: &Path) -> Result<Self> {
         let raw_bytes =
@@ -626,10 +655,75 @@ impl CachedElfModule {
         }
         Some(next)
     }
+
+    /// Steps one AArch64 stack frame upward using `.eh_frame` CFI rules.
+    /// `read_u64` reads an 8-byte word from the target process's virtual address space.
+    pub fn step_eh_frame_aarch64<F>(
+        &self,
+        svma: u64,
+        cur: &Aarch64UnwindRegs,
+        mut read_u64: F,
+    ) -> Option<Aarch64UnwindRegs>
+    where
+        F: FnMut(u64) -> Option<u64>,
+    {
+        let (eh, parsed_hdr, bases) = self.eh_frame.as_ref()?;
+        let fde = if let Some(table) = parsed_hdr.as_ref().and_then(|h| h.table()) {
+            table
+                .fde_for_address(eh, bases, svma, EhFrame::cie_from_offset)
+                .or_else(|_| eh.fde_for_address(bases, svma, EhFrame::cie_from_offset))
+                .ok()?
+        } else {
+            eh.fde_for_address(bases, svma, EhFrame::cie_from_offset)
+                .ok()?
+        };
+        let ra_reg = fde.cie().return_address_register();
+        let mut uctx = UnwindContext::new();
+        let row = fde
+            .unwind_info_for_address(eh, bases, &mut uctx, svma)
+            .ok()?;
+
+        let cfa: u64 = match row.cfa() {
+            CfaRule::RegisterAndOffset { register, offset } => {
+                let base = cur.regs.get(register.0 as usize).copied().flatten()?;
+                (base as i64).wrapping_add(*offset) as u64
+            }
+            CfaRule::Expression(expr) => {
+                if let Some(val) =
+                    eval_dwarf_expr_aarch64(eh, *expr, self.addr_size, cur, None, &mut read_u64)
+                {
+                    val
+                } else {
+                    return step_frame_pointer_aarch64(cur, &mut read_u64);
+                }
+            }
+        };
+        if cfa == 0 {
+            return None;
+        }
+
+        let next =
+            eval_row_registers_aarch64(eh, row, ra_reg, cfa, self.addr_size, cur, &mut read_u64)?;
+
+        let next_pc = next.pc()?;
+        if !is_canonical_user_addr_aarch64(next_pc) || !next_pc.is_multiple_of(4) {
+            return None;
+        }
+        // Guard against non-monotonic stack loops when PC & SP both fail to advance.
+        if Some(next_pc) == cur.pc() && next.sp() == cur.sp() {
+            return None;
+        }
+        Some(next)
+    }
 }
 
 fn is_canonical_user_addr(addr: u64) -> bool {
     (0x1000..=0x0000_7fff_ffff_ffff).contains(&addr)
+}
+
+/// Linux AArch64 48-bit user virtual address range (`libc`, `ld.so`, and stacks map around `0xffff_xxxx_xxxx`).
+pub(crate) fn is_canonical_user_addr_aarch64(addr: u64) -> bool {
+    (0x1000..=0x000f_ffff_ffff_ffff).contains(&addr)
 }
 
 fn eval_row_registers_x86_64<F>(
@@ -766,6 +860,203 @@ where
     next.regs[X86_64UnwindRegs::RBP] = Some(saved_rbp);
     next.regs[X86_64UnwindRegs::RSP] = Some(rbp.wrapping_add(16));
     next.regs[X86_64UnwindRegs::RIP] = Some(ret_rip);
+    Some(next)
+}
+
+fn eval_row_registers_aarch64<F>(
+    eh: &EhFrame<GimliSlice>,
+    row: &UnwindTableRow<usize>,
+    ra_reg: Register,
+    cfa: u64,
+    addr_size: u8,
+    cur: &Aarch64UnwindRegs,
+    read_u64: &mut F,
+) -> Option<Aarch64UnwindRegs>
+where
+    F: FnMut(u64) -> Option<u64>,
+{
+    let mut next = Aarch64UnwindRegs::default();
+    // Default caller SP on AArch64 is the CFA.
+    next.regs[Aarch64UnwindRegs::SP] = Some(cfa);
+
+    for reg_idx in 0..=31u16 {
+        let idx = reg_idx as usize;
+        if idx == Aarch64UnwindRegs::SP {
+            if let Some(rule) = row.register(Register(reg_idx)) {
+                match rule {
+                    RegisterRule::Undefined => next.regs[idx] = None,
+                    RegisterRule::SameValue => next.regs[idx] = cur.regs[idx],
+                    RegisterRule::Offset(off) => {
+                        let addr = (cfa as i64).wrapping_add(off) as u64;
+                        next.regs[idx] = read_u64(addr);
+                    }
+                    RegisterRule::ValOffset(off) => {
+                        next.regs[idx] = Some((cfa as i64).wrapping_add(off) as u64);
+                    }
+                    RegisterRule::Register(other) => {
+                        next.regs[idx] = cur.regs.get(other.0 as usize).copied().flatten();
+                    }
+                    RegisterRule::Expression(expr) => {
+                        let addr =
+                            eval_dwarf_expr_aarch64(eh, expr, addr_size, cur, Some(cfa), read_u64)?;
+                        next.regs[idx] = read_u64(addr);
+                    }
+                    RegisterRule::ValExpression(expr) => {
+                        next.regs[idx] =
+                            eval_dwarf_expr_aarch64(eh, expr, addr_size, cur, Some(cfa), read_u64);
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        match row.register(Register(reg_idx)) {
+            None => {
+                // AAPCS64 callee-saved GPRs `x19..=x29` preserve value when no explicit rule exists.
+                if (19..=29).contains(&idx) {
+                    next.regs[idx] = cur.regs[idx];
+                }
+            }
+            Some(RegisterRule::Undefined) => {
+                next.regs[idx] = None;
+            }
+            Some(RegisterRule::SameValue) => {
+                next.regs[idx] = cur.regs[idx];
+            }
+            Some(RegisterRule::Offset(off)) => {
+                let addr = (cfa as i64).wrapping_add(off) as u64;
+                next.regs[idx] = read_u64(addr);
+            }
+            Some(RegisterRule::ValOffset(off)) => {
+                next.regs[idx] = Some((cfa as i64).wrapping_add(off) as u64);
+            }
+            Some(RegisterRule::Register(other)) => {
+                next.regs[idx] = cur.regs.get(other.0 as usize).copied().flatten();
+            }
+            Some(RegisterRule::Expression(expr)) => {
+                let addr = eval_dwarf_expr_aarch64(eh, expr, addr_size, cur, Some(cfa), read_u64)?;
+                next.regs[idx] = read_u64(addr);
+            }
+            Some(RegisterRule::ValExpression(expr)) => {
+                next.regs[idx] =
+                    eval_dwarf_expr_aarch64(eh, expr, addr_size, cur, Some(cfa), read_u64);
+            }
+            _ => {}
+        }
+    }
+
+    // Recover caller PC from the FDE's `return_address_register` (typically `x30` / LR).
+    let next_pc = match row.register(ra_reg) {
+        Some(RegisterRule::Undefined) => None,
+        None | Some(RegisterRule::SameValue) => {
+            let lr = cur.regs.get(ra_reg.0 as usize).copied().flatten();
+            // Clear the consumed return-address register so a stale LR cannot loop in a caller frame.
+            if let Some(slot) = next.regs.get_mut(ra_reg.0 as usize) {
+                *slot = None;
+            }
+            lr
+        }
+        Some(RegisterRule::Offset(off)) => {
+            let addr = (cfa as i64).wrapping_add(off) as u64;
+            read_u64(addr)
+        }
+        Some(RegisterRule::ValOffset(off)) => Some((cfa as i64).wrapping_add(off) as u64),
+        Some(RegisterRule::Register(other)) => cur.regs.get(other.0 as usize).copied().flatten(),
+        Some(RegisterRule::Expression(expr)) => {
+            let addr = eval_dwarf_expr_aarch64(eh, expr, addr_size, cur, Some(cfa), read_u64)?;
+            read_u64(addr)
+        }
+        Some(RegisterRule::ValExpression(expr)) => {
+            eval_dwarf_expr_aarch64(eh, expr, addr_size, cur, Some(cfa), read_u64)
+        }
+        _ => None,
+    };
+    next.pc = next_pc;
+    Some(next)
+}
+
+/// Evaluates DWARF `.eh_frame` expressions for AArch64.
+fn eval_dwarf_expr_aarch64<F>(
+    eh: &EhFrame<GimliSlice>,
+    expr: gimli::UnwindExpression<usize>,
+    addr_size: u8,
+    cur: &Aarch64UnwindRegs,
+    initial_cfa: Option<u64>,
+    read_u64: &mut F,
+) -> Option<u64>
+where
+    F: FnMut(u64) -> Option<u64>,
+{
+    let dwarf_expr = expr.get(eh).ok()?;
+    let encoding = Encoding {
+        address_size: addr_size,
+        format: Format::Dwarf32,
+        version: 4,
+    };
+    let mut eval = dwarf_expr.evaluation(encoding);
+    if let Some(cfa) = initial_cfa {
+        eval.set_initial_value(cfa);
+    }
+    let mut state = eval.evaluate().ok()?;
+    loop {
+        match state {
+            EvaluationResult::Complete => {
+                let pieces = eval.result();
+                let piece = pieces.first()?;
+                return match piece.location {
+                    gimli::Location::Address { address } => Some(address),
+                    gimli::Location::Value { value } => value.to_u64(u64::MAX).ok(),
+                    _ => None,
+                };
+            }
+            EvaluationResult::RequiresRegister { register, .. } => {
+                let v = cur.regs.get(register.0 as usize).copied().flatten()?;
+                state = eval.resume_with_register(Value::Generic(v)).ok()?;
+            }
+            EvaluationResult::RequiresMemory { address, .. } => {
+                let v = read_u64(address)?;
+                state = eval.resume_with_memory(Value::Generic(v)).ok()?;
+            }
+            EvaluationResult::RequiresFrameBase => {
+                state = eval.resume_with_frame_base(initial_cfa?).ok()?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Frame-pointer (`x29`/`x30`) fallback for JIT / vDSO / frameless-CFI frames on AArch64.
+pub fn step_frame_pointer_aarch64<F>(
+    cur: &Aarch64UnwindRegs,
+    mut read_u64: F,
+) -> Option<Aarch64UnwindRegs>
+where
+    F: FnMut(u64) -> Option<u64>,
+{
+    let fp = cur.fp()?;
+    if fp == 0 || !fp.is_multiple_of(8) {
+        return None;
+    }
+    if let Some(sp) = cur.sp() {
+        // Sanity check: FP should lie at or above SP within reasonable thread stack distance (16 MiB).
+        if fp < sp || fp.saturating_sub(sp) > (16 << 20) {
+            return None;
+        }
+    }
+    let saved_fp = read_u64(fp)?;
+    let ret_pc = read_u64(fp.wrapping_add(8))?;
+    if !is_canonical_user_addr_aarch64(ret_pc) || !ret_pc.is_multiple_of(4) {
+        return None;
+    }
+    if saved_fp != 0 && saved_fp <= fp {
+        return None;
+    }
+    let mut next = *cur;
+    next.regs[Aarch64UnwindRegs::X29] = Some(saved_fp);
+    next.regs[Aarch64UnwindRegs::SP] = Some(fp.wrapping_add(16));
+    next.regs[Aarch64UnwindRegs::X30] = None;
+    next.pc = Some(ret_pc);
     Some(next)
 }
 
@@ -2518,6 +2809,199 @@ mod lld_layout_tests {
         assert_eq!(la, "a/util.c");
         assert_eq!(lb, "b/util.c");
         assert_eq!(lm, "main.c");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_frame_pointer_aarch64_handles_high_va_and_rejects_bad_frames() {
+        let mut mem: HashMap<u64, u64> = HashMap::new();
+        let sp = 0x0000_ffff_f700_0000u64;
+        let fp1 = sp + 0x20;
+        let fp2 = sp + 0x60;
+        let ret1 = 0x0000_ffff_f780_1234u64;
+        let ret2 = 0x0000_0000_0040_2008u64;
+
+        mem.insert(fp1, fp2);
+        mem.insert(fp1 + 8, ret1);
+        mem.insert(fp2, 0);
+        mem.insert(fp2 + 8, ret2);
+
+        let mut cur = Aarch64UnwindRegs::default();
+        cur.regs[Aarch64UnwindRegs::SP] = Some(sp);
+        cur.regs[Aarch64UnwindRegs::X29] = Some(fp1);
+        cur.regs[Aarch64UnwindRegs::X30] = Some(0x0000_ffff_f780_9999);
+        cur.pc = Some(0x0000_ffff_f780_1000);
+
+        let next = step_frame_pointer_aarch64(&cur, |a| mem.get(&a).copied())
+            .expect("expected valid step to caller");
+        assert_eq!(next.pc(), Some(ret1));
+        assert_eq!(next.fp(), Some(fp2));
+        assert_eq!(next.sp(), Some(fp1 + 16));
+        assert_eq!(next.lr(), None);
+
+        let next2 = step_frame_pointer_aarch64(&next, |a| mem.get(&a).copied())
+            .expect("expected second valid step");
+        assert_eq!(next2.pc(), Some(ret2));
+        assert_eq!(next2.fp(), Some(0));
+        assert!(step_frame_pointer_aarch64(&next2, |a| mem.get(&a).copied()).is_none());
+
+        // Reject unaligned FP.
+        let mut bad_fp = cur;
+        bad_fp.regs[Aarch64UnwindRegs::X29] = Some(fp1 + 4);
+        assert!(step_frame_pointer_aarch64(&bad_fp, |a| mem.get(&a).copied()).is_none());
+
+        // Reject non-canonical / unaligned return PC.
+        let mut bad_mem = mem.clone();
+        bad_mem.insert(fp1 + 8, ret1 + 2);
+        assert!(step_frame_pointer_aarch64(&cur, |a| bad_mem.get(&a).copied()).is_none());
+        bad_mem.insert(fp1 + 8, 0xffff_8000_0000_1000);
+        assert!(step_frame_pointer_aarch64(&cur, |a| bad_mem.get(&a).copied()).is_none());
+
+        // Reject non-monotonic FP cycle.
+        let mut cyc_mem = mem;
+        cyc_mem.insert(fp1, fp1);
+        assert!(step_frame_pointer_aarch64(&cur, |a| cyc_mem.get(&a).copied()).is_none());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn aarch64_eh_frame_unwinds_omit_frame_pointer_and_rt_sigreturn() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let dir =
+            std::env::temp_dir().join(format!("mpidbg-aarch64-cfi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("cfi_test.c");
+        let bin = dir.join("cfi_test");
+        std::fs::write(
+            &src,
+            r#"
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t in_handler = 0;
+
+static void sig_handler(int sig) {
+    (void)sig;
+    in_handler = 1;
+    pause();
+}
+
+__attribute__((noinline))
+static void leaf_pause(int trigger_sig) {
+    if (trigger_sig) {
+        raise(SIGUSR1);
+    } else {
+        puts("READY");
+        fflush(stdout);
+        pause();
+    }
+}
+
+__attribute__((noinline))
+static void middle_fn(int trigger_sig) {
+    volatile int x = trigger_sig + 41;
+    leaf_pause(trigger_sig);
+    (void)x;
+}
+
+__attribute__((noinline))
+static void outer_fn(int trigger_sig) {
+    volatile int y = trigger_sig + 7;
+    middle_fn(trigger_sig);
+    (void)y;
+}
+
+int main(int argc, char **argv) {
+    int mode = (argc > 1 && argv[1][0] == 's') ? 1 : 0;
+    if (mode) {
+        struct sigaction sa = {0};
+        sa.sa_handler = sig_handler;
+        sigaction(SIGUSR1, &sa, NULL);
+    }
+    if (mode) {
+        puts("READY");
+        fflush(stdout);
+        /* spin briefly after raising inside signal handler via child sleep */
+    }
+    outer_fn(mode);
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+
+        let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+        let ok = Command::new(&cc)
+            .args(["-g", "-O2", "-fomit-frame-pointer", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+
+        // 1. Deep 3-level `-O2 -fomit-frame-pointer` call chain.
+        let mut child = Command::new(&bin)
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn cfi_test");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let cache = NodeSymbolCache::new();
+        let frames = crate::ptrace_aarch64::sample_process_stack(child.id(), 32, &cache)
+            .expect("sample omit-frame-pointer stack");
+        let names: Vec<&str> = frames.iter().map(|f| f.func.as_str()).collect();
+        let _ = child.kill();
+        let _ = child.wait();
+        for expected in ["leaf_pause", "middle_fn", "outer_fn", "main"] {
+            assert!(
+                names.contains(&expected),
+                "expected `{expected}` in aarch64 CFI stack, got: {names:?}"
+            );
+        }
+
+        // 2. Unwind across `__kernel_rt_sigreturn`.
+        let mut child_sig = Command::new(&bin)
+            .arg("s")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn cfi_test s");
+        line.clear();
+        BufReader::new(child_sig.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        let sig_frames =
+            crate::ptrace_aarch64::sample_process_stack(child_sig.id(), 32, &cache)
+                .expect("sample signal stack");
+        let sig_names: Vec<&str> = sig_frames.iter().map(|f| f.func.as_str()).collect();
+        let _ = child_sig.kill();
+        let _ = child_sig.wait();
+        for expected in [
+            "sig_handler",
+            "__kernel_rt_sigreturn",
+            "leaf_pause",
+            "middle_fn",
+            "outer_fn",
+            "main",
+        ] {
+            assert!(
+                sig_names.contains(&expected),
+                "expected `{expected}` in aarch64 signal CFI stack, got: {sig_names:?}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

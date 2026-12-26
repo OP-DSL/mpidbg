@@ -183,6 +183,14 @@ enum Commands {
         /// Optional path of the application binary (symbols are otherwise taken from the trace).
         app: Option<String>,
     },
+    /// Post-mortem triage of ELF core files from a crashed MPI job (`mpidbg core ./app cores/`).
+    Core {
+        /// Path to the application executable matching the core files.
+        exe: PathBuf,
+        /// Core file paths or directories containing ELF `ET_CORE` dumps.
+        #[arg(required = true)]
+        cores: Vec<PathBuf>,
+    },
     /// Attach to an already-running job: Slurm (`mpidbg attach --job <JOBID>`) or PBS
     /// (`mpidbg attach --pbs-job <JOBID>`, OpenPBS / PBS Professional / Torque).
     Attach {
@@ -422,6 +430,12 @@ async fn main() -> Result<()> {
             .await?;
             Some(Arc::new(sess))
         }
+        Some(Commands::Core { exe, cores }) => {
+            let sess =
+                SessionController::open_core_files(exe, cores, &daemon_bin, TreeConfig::default())
+                    .await?;
+            Some(Arc::new(sess))
+        }
         Some(Commands::Attach {
             job,
             pbs_job,
@@ -521,6 +535,11 @@ async fn main() -> Result<()> {
             (None, None) => vec!["attach".into()],
         },
         Some(Commands::Replay { dir, .. }) => vec!["replay".into(), dir.display().to_string()],
+        Some(Commands::Core { exe, cores }) => {
+            let mut v = vec!["core".into(), exe.display().to_string()];
+            v.extend(cores.iter().map(|c| c.display().to_string()));
+            v
+        }
         Some(Commands::Record { argv, .. }) => argv.clone(),
         Some(Commands::HeapLinkFlags)
         | Some(Commands::Session { .. })

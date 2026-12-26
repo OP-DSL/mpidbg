@@ -212,16 +212,16 @@ impl NodeRankManager {
                         .filter(|m| {
                             is_unpinned(m)
                                 && m.gdb.as_ref().is_some_and(|g| Arc::strong_count(g) <= 2)
-                                && read_proc_state_char(m.pid) == Some('t')
+                                && (m.core_path.is_some() || read_proc_state_char(m.pid) == Some('t'))
                         })
                         .min_by_key(|m| m.last_gdb_use)
-                        .map(|m| (m.rank, m.pid));
+                        .map(|m| (m.rank, m.pid, m.core_path.is_some()));
                     let has_unpinned_busy = candidate.is_none()
                         && guard.values().any(|m| is_unpinned(m) && m.gdb.is_some());
                     (active, in_flight, candidate, has_unpinned_busy)
                 };
 
-                if let Some((v_rank, v_pid)) = candidate {
+                if let Some((v_rank, v_pid, is_core)) = candidate {
                     let v_lock =
                         Arc::clone(self.attach_locks.lock().await.entry(v_rank).or_default());
                     if let Ok(_v_guard) = v_lock.try_lock() {
@@ -243,14 +243,18 @@ impl NodeRankManager {
                             }
                         };
                         if let Some(v_gdb) = maybe_gdb {
-                            // Deliver SIGSTOP before detaching GDB so the rank stays frozen in
-                            // group-stop rather than resuming freely when ptrace releases it.
-                            unsafe {
-                                let _ = libc::kill(v_pid as libc::pid_t, libc::SIGSTOP);
+                            if !is_core {
+                                // Deliver SIGSTOP before detaching GDB so the rank stays frozen in
+                                // group-stop rather than resuming freely when ptrace releases it.
+                                unsafe {
+                                    let _ = libc::kill(v_pid as libc::pid_t, libc::SIGSTOP);
+                                }
+                                let _ = v_gdb.detach().await;
                             }
-                            let _ = v_gdb.detach().await;
                             let _ = v_gdb.shutdown().await;
-                            wait_until_stopped_state(v_pid, Duration::from_millis(100));
+                            if !is_core {
+                                wait_until_stopped_state(v_pid, Duration::from_millis(100));
+                            }
                             self.attach_slot_notify.notify_waiters();
                             tracing::debug!(
                                 evicted_rank = v_rank,
@@ -557,10 +561,10 @@ impl NodeRankManager {
             )
         };
 
-        let (rr_port, rr_exe) = {
+        let (rr_port, core_path, exe_path) = {
             let guard = self.ranks.lock().await;
             let mr = guard.get(&rank).context("rank missing")?;
-            (mr.rr_port, mr.exe_path.clone())
+            (mr.rr_port, mr.core_path.clone(), mr.exe_path.clone())
         };
         let choice = if rr_port.is_some() {
             // rr 5.x advertises a target description (AVX-512, bfloat16) that GDB < ~11 cannot parse
@@ -573,6 +577,8 @@ impl NodeRankManager {
                 note: None,
                 capable: true,
             }
+        } else if core_path.is_some() {
+            self.gdb_choice_for_exe(&exe_path).await
         } else {
             self.gdb_choice_for_pid(pid).await
         };
@@ -586,8 +592,54 @@ impl NodeRankManager {
         if let Some(major) = choice.major {
             gdb.set_version_major(major);
         }
+        if let Some(cp) = core_path {
+            let sig = match gdb.open_core(&exe_path, &cp).await {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = gdb.shutdown().await;
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed opening core file {} for rank {rank}",
+                            cp.display()
+                        )
+                    });
+                }
+            };
+            let mut restored_frame = None;
+            let mut restored_lwp = None;
+            if let Some(lvl) = saved_frame_level {
+                let thread_ok = match saved_frame_lwp {
+                    Some(lwp) => match gdb.thread_list().await {
+                        Ok(threads) => match threads.iter().find(|(_, l, _)| *l == Some(lwp)) {
+                            Some((id, _, _)) => gdb.select_thread(id).await.is_ok(),
+                            None => false,
+                        },
+                        Err(_) => false,
+                    },
+                    None => true,
+                };
+                if thread_ok && (lvl == 0 || gdb.stack_select_frame(lvl).await.is_ok()) {
+                    restored_frame = Some(lvl);
+                    restored_lwp = saved_frame_lwp;
+                }
+            }
+            let gdb_arc = Arc::new(gdb);
+            let mut guard = self.ranks.lock().await;
+            if let Some(mr) = guard.get_mut(&rank) {
+                mr.paused_sigstop = true;
+                if sig.is_some() {
+                    mr.core_signal = sig;
+                }
+                mr.last_gdb_use = std::time::Instant::now();
+                mr.selected_frame_level = restored_frame;
+                mr.selected_frame_lwp = restored_lwp;
+                mr.gdb = Some(Arc::clone(&gdb_arc));
+            }
+            slot_guard.commit();
+            return Ok(gdb_arc);
+        }
         if let Some(port) = rr_port {
-            let exe = (rr_exe.as_os_str() != "-" && rr_exe.is_file()).then_some(rr_exe.as_path());
+            let exe = (exe_path.as_os_str() != "-" && exe_path.is_file()).then_some(exe_path.as_path());
             if let Err(e) = gdb.connect_rr(port, exe).await {
                 let _ = gdb.shutdown().await;
                 return Err(e).with_context(|| {

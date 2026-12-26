@@ -1,14 +1,11 @@
-//! Non-destructive live Linux `aarch64` top-frame and frame-pointer stack sampler using
-//! `PTRACE_SEIZE` + `PTRACE_INTERRUPT`, `PTRACE_GETREGSET(NT_PRSTATUS)`, `/proc/<pid>/mem`, and
-//! `NodeSymbolCache`.
-//!
-//! Full multi-frame unwinding on `aarch64` still falls back to GDB because `.eh_frame` CFI
-//! stepping is `x86_64`-only. This module gives `aarch64` native top-frame sampling at stop
-//! events (startup hold, crash trap, interrupt, `register_stopped_rank`, memory threshold) and
-//! walks the AAPCS64 `(x29, x30)` frame-pointer chain far enough to skip `crash_guard.so` shims.
+//! Non-destructive live Linux `aarch64` stack sampler using `PTRACE_SEIZE` +
+//! `PTRACE_INTERRUPT`, `PTRACE_GETREGSET(NT_PRSTATUS)`, `/proc/<pid>/mem`, and `NodeSymbolCache`
+//! (`.eh_frame` CFI + AAPCS64 frame-pointer fallback + `rt_sigreturn` frame recovery).
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-use crate::cache::NodeSymbolCache;
+use crate::cache::{
+    is_canonical_user_addr_aarch64, step_frame_pointer_aarch64, Aarch64UnwindRegs, NodeSymbolCache,
+};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use crate::maps::ProcMaps;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -183,7 +180,7 @@ impl PtraceSeizeGuard {
         Ok(guard)
     }
 
-    fn get_regs(&self) -> Result<UserPtRegs> {
+    fn get_regs(&self) -> Result<Aarch64UnwindRegs> {
         let mut regs = UserPtRegs::default();
         let mut iov = libc::iovec {
             iov_base: &mut regs as *mut UserPtRegs as *mut libc::c_void,
@@ -205,7 +202,13 @@ impl PtraceSeizeGuard {
                 self.pid
             );
         }
-        Ok(regs)
+        let mut out = Aarch64UnwindRegs::default();
+        for (i, v) in regs.regs.iter().enumerate() {
+            out.regs[i] = Some(*v);
+        }
+        out.regs[Aarch64UnwindRegs::SP] = Some(regs.sp);
+        out.pc = Some(regs.pc);
+        Ok(out)
     }
 
     fn detach(&mut self) {
@@ -248,6 +251,39 @@ pub fn sample_process_stack(
     sample_process_stack_opts(pid, max_depth, false, cache)
 }
 
+/// Restores the interrupted register context from a Linux AArch64 `rt_sigframe` at `sp`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn step_rt_sigreturn_aarch64(
+    sp: u64,
+    mut read_u64: impl FnMut(u64) -> Option<u64>,
+) -> Option<Aarch64UnwindRegs> {
+    // Kernel ABI: `struct rt_sigframe { siginfo_t info; ucontext_t uc; }` lives at `sp`.
+    let mcontext_off =
+        std::mem::size_of::<libc::siginfo_t>() + std::mem::offset_of!(libc::ucontext_t, uc_mcontext);
+    let mcontext_base = sp.checked_add(mcontext_off as u64)?;
+    let regs_base = mcontext_base.checked_add(std::mem::offset_of!(libc::mcontext_t, regs) as u64)?;
+    let sp_addr = mcontext_base.checked_add(std::mem::offset_of!(libc::mcontext_t, sp) as u64)?;
+    let pc_addr = mcontext_base.checked_add(std::mem::offset_of!(libc::mcontext_t, pc) as u64)?;
+
+    let restored_pc = read_u64(pc_addr)?;
+    let restored_sp = read_u64(sp_addr)?;
+    if !is_canonical_user_addr_aarch64(restored_pc)
+        || !restored_pc.is_multiple_of(4)
+        || !is_canonical_user_addr_aarch64(restored_sp)
+    {
+        return None;
+    }
+
+    let mut next = Aarch64UnwindRegs::default();
+    for i in 0..31usize {
+        let addr = regs_base.checked_add((i * 8) as u64)?;
+        next.regs[i] = read_u64(addr);
+    }
+    next.regs[Aarch64UnwindRegs::SP] = Some(restored_sp);
+    next.pc = Some(restored_pc);
+    Some(next)
+}
+
 /// Samples the live call stack of `pid` on Linux `aarch64`; if `keep_stopped` is true, sends
 /// `SIGSTOP` before detaching so an already-paused target rank stays paused.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -259,7 +295,7 @@ pub fn sample_process_stack_opts(
 ) -> Result<Vec<StackFrameWire>> {
     let maps = ProcMaps::from_pid(pid)?;
     let mut guard = PtraceSeizeGuard::seize_and_interrupt(pid, keep_stopped)?;
-    let regs = guard.get_regs()?;
+    let mut cur_regs = guard.get_regs()?;
     let mem_file = File::open(format!("/proc/{pid}/mem")).ok();
 
     let read_u64 = |addr: u64| -> Option<u64> {
@@ -269,73 +305,151 @@ pub fn sample_process_stack_opts(
         Some(u64::from_le_bytes(buf))
     };
 
-    let raw_pcs = walk_aarch64_raw_pcs(
-        regs.pc,
-        regs.regs[29],
-        regs.regs[30],
-        max_depth,
-        |addr| maps.find_region(addr).is_some_and(|r| r.is_executable()),
-        read_u64,
-    );
-
     let mut frames: Vec<StackFrameWire> = Vec::new();
-    for (addr, exact) in raw_pcs {
-        if frames.len() >= max_depth {
+    let mut prev_was_sigreturn = false;
+    for step_idx in 0..max_depth {
+        let Some(pc) = cur_regs.pc() else {
+            break;
+        };
+        if pc == 0 || frames.len() >= max_depth {
             break;
         }
-        let is_sigret = is_aarch64_rt_sigreturn_code(&read_u64, addr);
-        let lookup_vaddr = if exact || is_sigret {
-            addr
+
+        let is_sigreturn = maps
+            .module_path_for(pc)
+            .and_then(|(reg, mp)| {
+                let m = cache.get_or_load(mp).ok()?;
+                let sym = m.lookup_symtab(m.vaddr_to_svma(pc, reg))?;
+                Some(matches!(
+                    sym,
+                    "__kernel_rt_sigreturn" | "__restore_rt" | "__sigtramp"
+                ))
+            })
+            .unwrap_or(false)
+            || is_aarch64_rt_sigreturn_code(&read_u64, pc);
+
+        // For normal caller frames (`step_idx > 0`), `pc` is the return address after `bl`/`blr`;
+        // for leaf frames, signal trampolines, and the interrupted instruction immediately behind
+        // a signal trampoline, look up the exact `pc`.
+        let lookup_vaddr = if step_idx == 0 || is_sigreturn || prev_was_sigreturn {
+            pc
         } else {
-            addr.saturating_sub(1)
+            pc.saturating_sub(4)
         };
-        if let Some((region, mod_path)) = maps.module_path_for(lookup_vaddr) {
-            if let Ok(module) = cache.get_or_load(mod_path) {
-                let svma = module.vaddr_to_svma(lookup_vaddr, region);
-                let mut resolved = module.symbolize_svma(addr, svma, frames.len() as u32);
-                if is_sigret {
-                    if let Some(f) = resolved.first_mut().filter(|f| f.func.contains("0x")) {
-                        f.func = "__kernel_rt_sigreturn".into();
-                    }
-                }
-                let hit_entry = resolved.iter().any(|f| f.func == "_start");
-                frames.append(&mut resolved);
-                if hit_entry {
-                    break;
-                }
-            } else {
-                frames.push(StackFrameWire {
-                    level: frames.len() as u32,
-                    addr,
-                    func: if is_sigret {
-                        "__kernel_rt_sigreturn".into()
-                    } else {
-                        format!("0x{addr:x}")
-                    },
-                    file: None,
-                    fullname: None,
-                    line: None,
-                });
+        prev_was_sigreturn = is_sigreturn;
+
+        let leaf_lr_fallback = |cur: &Aarch64UnwindRegs| -> Option<Aarch64UnwindRegs> {
+            if step_idx != 0 {
+                return None;
             }
-        } else {
+            let lr = cur.lr()?;
+            if lr == 0 || lr == pc || !lr.is_multiple_of(4) {
+                return None;
+            }
+            if !maps.find_region(lr).is_some_and(|r| r.is_executable()) {
+                return None;
+            }
+            let mut n = *cur;
+            n.pc = Some(lr);
+            n.regs[Aarch64UnwindRegs::X30] = None;
+            Some(n)
+        };
+
+        let next_regs = if is_sigreturn {
             frames.push(StackFrameWire {
                 level: frames.len() as u32,
-                addr,
-                func: if is_sigret {
-                    "__kernel_rt_sigreturn".into()
-                } else {
-                    "[vdso]".into()
-                },
+                addr: pc,
+                func: "__kernel_rt_sigreturn".into(),
                 file: None,
                 fullname: None,
                 line: None,
             });
-        }
+            cur_regs
+                .sp()
+                .and_then(|sp| step_rt_sigreturn_aarch64(sp, read_u64))
+        } else if let Some((region, mod_path)) = maps.module_path_for(lookup_vaddr) {
+            if let Ok(module) = cache.get_or_load(mod_path) {
+                let svma = module.vaddr_to_svma(lookup_vaddr, region);
+                let mut resolved = module.symbolize_svma(pc, svma, frames.len() as u32);
+                let hit_entry = resolved.iter().any(|f| f.func == "_start");
+                frames.append(&mut resolved);
+                if hit_entry || frames.len() >= max_depth {
+                    break;
+                }
+                module
+                    .step_eh_frame_aarch64(svma, &cur_regs, read_u64)
+                    .or_else(|| step_frame_pointer_aarch64(&cur_regs, read_u64))
+                    .or_else(|| leaf_lr_fallback(&cur_regs))
+            } else {
+                frames.push(StackFrameWire {
+                    level: frames.len() as u32,
+                    addr: pc,
+                    func: format!("0x{pc:x}"),
+                    file: None,
+                    fullname: None,
+                    line: None,
+                });
+                step_frame_pointer_aarch64(&cur_regs, read_u64)
+                    .or_else(|| leaf_lr_fallback(&cur_regs))
+            }
+        } else {
+            frames.push(StackFrameWire {
+                level: frames.len() as u32,
+                addr: pc,
+                func: "[vdso]".into(),
+                file: None,
+                fullname: None,
+                line: None,
+            });
+            step_frame_pointer_aarch64(&cur_regs, read_u64)
+                .or_else(|| leaf_lr_fallback(&cur_regs))
+        };
+
+        let Some(nr) = next_regs else {
+            break;
+        };
+        cur_regs = nr;
     }
 
     guard.detach();
     frames.truncate(max_depth);
     Ok(frames)
+}
+
+/// Samples multiple `(rank, pid)` processes concurrently on a Linux `aarch64` compute node
+/// (up to 8 worker threads) sharing a single `NodeSymbolCache`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub fn sample_ranks_parallel(
+    rank_pids: &[(u32, u32)],
+    max_depth: usize,
+    cache: &NodeSymbolCache,
+) -> Vec<(u32, Result<Vec<StackFrameWire>>)> {
+    if rank_pids.len() <= 1 {
+        return rank_pids
+            .iter()
+            .map(|&(rank, pid)| (rank, sample_process_stack(pid, max_depth, cache)))
+            .collect();
+    }
+    let workers = rank_pids.len().min(8);
+    let chunk_size = rank_pids.len().div_ceil(workers);
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in rank_pids.chunks(chunk_size) {
+            handles.push(s.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|&(rank, pid)| (rank, sample_process_stack(pid, max_depth, cache)))
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let mut out = Vec::with_capacity(rank_pids.len());
+        for h in handles {
+            if let Ok(mut part) = h.join() {
+                out.append(&mut part);
+            }
+        }
+        out
+    })
 }
 
 #[cfg(test)]

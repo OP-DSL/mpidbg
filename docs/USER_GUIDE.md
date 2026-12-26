@@ -121,8 +121,23 @@ In the replay session everything works as live (breakpoints, `print`, `bt`, `wat
 `reverse-continue (rc)`, `reverse-next (rn)`, `reverse-step (rs)`, `reverse-finish`. Typical use: `continue` to the
 crash, `focus [2]`, `watch -l table[3]`, `reverse-continue` to land on the write that corrupted it.
 Recording forces TCP for Open MPI (no shared-memory transport) and PMIx's message-based data store, runs ranks about
-2-5x slower, and needs all ranks to finish before an abnormal exit if you want complete traces. A modern GDB
-(>= 11) is needed for `rr` replay target descriptions; set `MPIDBG_RR_GDB` if the system `gdb` is older.
+2-5x slower, and needs all ranks to finish before an abnormal exit if you want complete traces. A modern GDB (>= 11) is needed for `rr` replay target descriptions; set `MPIDBG_RR_GDB` if the system `gdb` is older.
+
+### Post-mortem core-file triage (`mpidbg core`)
+
+Load a set of ELF core dumps from a crashed MPI job directly into the parallel stack tree and
+cross-rank inspection commands without re-running the job:
+```bash
+mpidbg core ./app core.0 core.1 core.2 core.3                 # explicit core files
+mpidbg core ./app ./cores/                                    # directory (non-ET_CORE files ignored)
+mpidbg --offline --agent -o postmortem core ./app ./cores/    # HTML/JSON/Markdown triage digest
+```
+Rank IDs are inferred from `rank-<R>` / `rank_<R>` filenames when unique, or from contiguous
+`core[._-]<R>` (`0..N`) names; otherwise cores are numbered `0..N` in sorted order. Core sessions
+are read-only (`stree`, `ranks`, `why-diverged`, `diff-ranks`, `locals`, `print`, `stats`,
+`outliers`, `x`/`examine`, `array`, and the TUI work; `continue`/`next`/`step`/`break`/`assign`
+return a read-only error). Terminating signals reported by GDB (`SIGSEGV`, `SIGABRT`, `SIGBUS`,
+`SIGFPE`, `SIGILL`) automatically populate `$faulting`.
 
 ## 5. Inspecting state across ranks
 
@@ -216,17 +231,17 @@ CPython 3.12 uses fixed `x86_64` offsets. All four versions (`3.12`, `3.13`, `3.
 live in CI by `tests/e2e_python_mpi.sh`. Unsupported CPython versions log a one-time warning (set
 `MPIDBG_DAEMON_LOG` to see the daemon's log) and fall back to native frames.
 
-**Architectures (`x86_64` and `aarch64`).** On Linux `x86_64`, stack sampling uses the fast out-of-process
-`ptrace`/`.eh_frame` unwinder without spawning GDB per rank. On `aarch64` (e.g. Grace-Hopper / ARM HPC
-nodes) and other non-`x86_64` Linux targets, stop events (startup hold, crash trap, interrupt, attach, and
-memory-threshold stops) sample top frames natively via `PTRACE_GETREGSET` + the frame-pointer chain on
-Linux `aarch64`, while full multi-frame backtraces fall back to GDB (bounded by `MPIDBG_MAX_GDB_PER_NODE`).
-The daemon emits a one-time notice that reaches CLI output (`note: ...`), the TUI log pane, and `--agent`/HTML
-digests (not only `MPIDBG_DAEMON_LOG`). A running rank is stopped for the moment GDB needs to attach and read its
-stack, then runs on (on `x86_64` too, once the rank has a GDB: after a breakpoint, for example). A rank in the
-middle of a `next`, `step` or `finish` is left alone, and `bt` says so. CI runs unit tests, the Open MPI scenario
-suite, and the core CPU E2E suite on native `ubuntu-24.04-arm` runners (single node, 4 KB pages, no Slurm or GPU).
-Set `MPIDBG_FORCE_GDB_STACKS=1` to force the GDB fallback path on `x86_64` for testing.
+**Architectures (`x86_64` and `aarch64`).** On Linux `x86_64` and Linux `aarch64`, stack sampling uses
+the fast out-of-process `ptrace`/`.eh_frame` CFI unwinder (with frame-pointer fallback and
+`rt_sigreturn` recovery) without spawning GDB per rank. On other non-`x86_64`/non-`aarch64` Linux
+targets, or when `MPIDBG_FORCE_GDB_STACKS=1` is set, full multi-frame backtraces fall back to GDB
+(bounded by `MPIDBG_MAX_GDB_PER_NODE`) with a one-time notice that reaches CLI output (`note: ...`),
+the TUI log pane, and `--agent`/HTML digests (not only `MPIDBG_DAEMON_LOG`). A running rank is stopped
+for the moment GDB needs to attach and read its stack, then runs on (on `x86_64` and `aarch64` too,
+once the rank has a GDB: after a breakpoint, for example). A rank in the middle of a `next`, `step` or
+`finish` is left alone, and `bt` says so. CI runs unit tests, the Open MPI scenario suite, and the
+core CPU E2E suite on native `ubuntu-24.04-arm` runners (single node, 4 KB pages, no Slurm or GPU).
+Set `MPIDBG_FORCE_GDB_STACKS=1` to force the GDB fallback path for testing.
 
 **Fortran.** Programs built with `gfortran` and the Cray compiler have been tried; `nvfortran`, `flang` and
 `ifx` binaries should work through GDB (array sections in `print`/`trace`, module variables) but have not
@@ -390,7 +405,7 @@ Build the application with `-fsanitize=address` (or `undefined`) for `--sanitize
 | `MPIDBG_MPICC` | `mpicc` / `cc` | MPI C compiler wrapper used to build the `--msgq` PMPI tracker. |
 | `MPIDBG_COMPUTE_SANITIZER` | `compute-sanitizer` | Path to NVIDIA `compute-sanitizer` for `run --gpu-memcheck`. |
 | `MPIDBG_DEBUGINFOD` | unset (disabled) | When set, leaves `debuginfod` enabled in spawned GDB processes. |
-| `MPIDBG_FORCE_GDB_STACKS` | unset | Force GDB-based stack unwinding on `x86_64` instead of the fast native unwinder. |
+| `MPIDBG_FORCE_GDB_STACKS` | unset | Force GDB-based stack unwinding on Linux `x86_64`/`aarch64` instead of the fast native `.eh_frame` unwinder. |
 | **Paths & logging** | | |
 | `MPIDBG_CACHE_DIR` | `$XDG_CACHE_HOME/mpidbg` | Private (`0700`) cache directory for compiled `--msgq` trackers. |
 | `MPIDBG_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/mpidbg` | Private (`0700`) directory for session/daemon Unix sockets (never `chmod`-ed). |

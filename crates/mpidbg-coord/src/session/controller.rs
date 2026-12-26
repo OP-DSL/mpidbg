@@ -841,6 +841,10 @@ impl SessionController {
         self.attached_mode
     }
 
+    pub fn is_core_mode(&self) -> bool {
+        self.launch_opts.lock().unwrap().core_mode
+    }
+
     pub fn with_psets<R>(&self, f: impl FnOnce(&PsetRegistry) -> R) -> R {
         let st = self.state.lock().unwrap();
         f(&st.psets)

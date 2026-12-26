@@ -259,9 +259,10 @@ pub(super) async fn gdb_thread_stacks(
         g.thread_list().await?
     };
     let mut per_thread: ThreadFrames = Vec::new();
+    let main_tid = if pid == 0 { 1 } else { pid };
     if list.is_empty() {
         let f = g.stack_list_frames(Some(0), Some(last)).await?;
-        per_thread.push((pid, String::new(), f));
+        per_thread.push((main_tid, String::new(), f));
     } else {
         // `--thread N` leaves N selected; `next`/`step`/`finish` act on the selected thread, so put
         // the user's thread back afterwards.
@@ -269,8 +270,16 @@ pub(super) async fn gdb_thread_stacks(
         let saved_frame = g.stack_info_frame().await.ok().map(|f| f.level);
         for (id, lwp, name) in list {
             if let Ok(f) = g.stack_list_frames_thread(&id, 0, last).await {
-                // GDB thread 1 is the leader when the LWP is unknown.
-                let tid = lwp.unwrap_or(if id == "1" { pid } else { 0 });
+                // GDB thread 1 is the leader when the LWP is unknown (and for `pid == 0` core files).
+                let tid = if pid == 0 {
+                    if id == "1" {
+                        main_tid
+                    } else {
+                        lwp.filter(|&w| w != main_tid).unwrap_or(0)
+                    }
+                } else {
+                    lwp.unwrap_or(if id == "1" { pid } else { 0 })
+                };
                 per_thread.push((tid, name, f));
             }
         }
@@ -288,7 +297,7 @@ pub(super) async fn gdb_thread_stacks(
                 f.func.truncate(i);
             }
         }
-        if !on_device && !frames.is_empty() {
+        if pid != 0 && !on_device && !frames.is_empty() {
             expand_missing_inlined_frames(pid, frames, sym_cache);
         }
     }
@@ -314,18 +323,21 @@ pub(super) fn thread_stacks_payload(
 ) -> (AggregatedPayload, Option<String>) {
     let mut threads = Vec::new();
     let mut notice = None;
+    let main_tid = if pid == 0 { 1 } else { pid };
     for (tid, comm, mut raw) in per_thread {
         // CPython (`WI-021`): splice `.py` frames in place of the interpreter's eval frames.
-        if let Some(msg) = crate::pyframes::stitch(pid, tid, &mut raw) {
-            if notice.is_none() {
-                notice = Some(msg);
+        if pid != 0 {
+            if let Some(msg) = crate::pyframes::stitch(pid, tid, &mut raw) {
+                if notice.is_none() {
+                    notice = Some(msg);
+                }
             }
         }
         let (_, frames) = strip_crash_guard_frames(raw);
         if frames.is_empty() {
             continue;
         }
-        let kind = mpidbg_core::classify_thread(tid == pid, &comm, &frames);
+        let kind = mpidbg_core::classify_thread(tid == main_tid, &comm, &frames);
         if kind == ThreadKind::System && scope != ThreadScope::All {
             continue;
         }

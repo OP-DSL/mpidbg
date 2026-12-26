@@ -38,19 +38,38 @@ async fn execute_on_node(
             vec![(target_ranks, AggregatedPayload::Ack)]
         }
         DownstreamCmd::InsertBreak(spec) => {
+            let mut active = Vec::new();
+            let mut out = Vec::new();
+            {
+                let guard = mgr.ranks.lock().await;
+                for r in ranks_vec {
+                    if guard.get(&r).is_some_and(|m| m.core_path.is_some()) {
+                        out.push((
+                            RankSet::singleton(r),
+                            AggregatedPayload::Error {
+                                message: "core-file session is read-only (cannot resume, step, or set breakpoints)".into(),
+                            },
+                        ));
+                    } else {
+                        active.push(r);
+                    }
+                }
+            }
+            if active.is_empty() {
+                return out;
+            }
             mgr.active_breaks.lock().await.insert(spec.id, spec.clone());
-            mgr.prefetch_gdbs(&ranks_vec).await;
+            mgr.prefetch_gdbs(&active).await;
             let par = attach_parallelism();
             let sem = Arc::new(tokio::sync::Semaphore::new(par));
             let mut set = tokio::task::JoinSet::new();
-            for r in ranks_vec {
+            for r in active {
                 let (mgr, spec, sem) = (Arc::clone(&mgr), spec.clone(), Arc::clone(&sem));
                 set.spawn(async move {
                     let _permit = sem.acquire().await;
                     plant_on_rank(mgr, r, spec).await
                 });
             }
-            let mut out = Vec::new();
             while let Some(res) = set.join_next().await {
                 if let Ok(item) = res {
                     out.push(item);
@@ -59,6 +78,20 @@ async fn execute_on_node(
             out
         }
         DownstreamCmd::DeleteBreak { id } => {
+            if mgr
+                .ranks
+                .lock()
+                .await
+                .values()
+                .any(|m| ranks_vec.contains(&m.rank) && m.core_path.is_some())
+            {
+                return vec![(
+                    target_ranks,
+                    AggregatedPayload::Error {
+                        message: "core-file session is read-only (cannot resume, step, or set breakpoints)".into(),
+                    },
+                )];
+            }
             mgr.active_breaks.lock().await.remove(&id);
             for r in ranks_vec {
                 let pair = {
@@ -88,6 +121,21 @@ async fn execute_on_node(
             }
             let mut out = Vec::new();
             for r in ranks_vec {
+                if mgr
+                    .ranks
+                    .lock()
+                    .await
+                    .get(&r)
+                    .is_some_and(|m| m.core_path.is_some())
+                {
+                    out.push((
+                        RankSet::singleton(r),
+                        AggregatedPayload::Error {
+                            message: "core-file session is read-only (cannot resume, step, or set breakpoints)".into(),
+                        },
+                    ));
+                    continue;
+                }
                 // GPU binaries get their vendor debugger before running, so device exceptions
                 // (illegal address, ...) are caught where they happen (`WI-015`).
                 let gpu_eager = !has_global_breaks
@@ -148,19 +196,33 @@ async fn execute_on_node(
         DownstreamCmd::Interrupt => {
             let mut out = Vec::new();
             for r in ranks_vec {
-                let (maybe_gdb, pid) = {
+                let (maybe_gdb, pid, is_core) = {
                     let mut guard = mgr.ranks.lock().await;
                     let Some(mr) = guard.get_mut(&r) else {
                         continue;
                     };
-                    if mr.gdb.is_none() {
-                        mr.paused_sigstop = true;
+                    if mr.core_path.is_some() {
+                        (None, 0, true)
+                    } else {
+                        if mr.gdb.is_none() {
+                            mr.paused_sigstop = true;
+                        }
+                        (
+                            mr.gdb.clone(),
+                            if mr.rr_port.is_some() { 0 } else { mr.pid },
+                            false,
+                        )
                     }
-                    (
-                        mr.gdb.clone(),
-                        if mr.rr_port.is_some() { 0 } else { mr.pid },
-                    )
                 };
+                if is_core {
+                    out.push((
+                        RankSet::singleton(r),
+                        AggregatedPayload::Error {
+                            message: "core-file session is read-only (cannot resume, step, or set breakpoints)".into(),
+                        },
+                    ));
+                    continue;
+                }
                 if let Some(g) = maybe_gdb {
                     // Not in the middle of a stack sample, whose own stop is never reported.
                     let lock = Arc::clone(mgr.attach_locks.lock().await.entry(r).or_default());
@@ -238,12 +300,22 @@ async fn execute_on_node(
         DownstreamCmd::Reverse(kind) => {
             let mut out = Vec::new();
             for r in ranks_vec {
-                let is_replay = mgr
+                let (is_replay, is_core) = mgr
                     .ranks
                     .lock()
                     .await
                     .get(&r)
-                    .is_some_and(|m| m.rr_port.is_some());
+                    .map(|m| (m.rr_port.is_some(), m.core_path.is_some()))
+                    .unwrap_or((false, false));
+                if is_core {
+                    out.push((
+                        RankSet::singleton(r),
+                        AggregatedPayload::Error {
+                            message: "core-file session is read-only (cannot resume, step, or set breakpoints)".into(),
+                        },
+                    ));
+                    continue;
+                }
                 if !is_replay {
                     out.push((
                         RankSet::singleton(r),
@@ -282,6 +354,21 @@ async fn execute_on_node(
         DownstreamCmd::Next | DownstreamCmd::Step | DownstreamCmd::Finish => {
             let mut out = Vec::new();
             for r in ranks_vec {
+                if mgr
+                    .ranks
+                    .lock()
+                    .await
+                    .get(&r)
+                    .is_some_and(|m| m.core_path.is_some())
+                {
+                    out.push((
+                        RankSet::singleton(r),
+                        AggregatedPayload::Error {
+                            message: "core-file session is read-only (cannot resume, step, or set breakpoints)".into(),
+                        },
+                    ));
+                    continue;
+                }
                 match mgr.ensure_gdb_for_rank(r).await {
                     Ok(g) => {
                         let res = match cmd {
@@ -320,6 +407,7 @@ async fn execute_on_node(
             let mut gdb_targets = Vec::new();
             let mut fast_targets = Vec::new();
             let mut gdb_fallback_ranks = Vec::new();
+            let mut core_reload_ranks = Vec::new();
             let mut attached_running = Vec::new();
             // Every rank gets an answer: the coordinator waits for one, and shows the reason.
             let mut no_stack: Vec<(u32, String)> = Vec::new();
@@ -329,6 +417,14 @@ async fn execute_on_node(
                 let guard = mgr.ranks.lock().await;
                 for &r in &ranks_vec {
                     if let Some(mr) = guard.get(&r) {
+                        if mr.core_path.is_some() {
+                            if let Some(g) = &mr.gdb {
+                                gdb_targets.push((r, Arc::clone(g), 0));
+                            } else if !mr.exited {
+                                core_reload_ranks.push(r);
+                            }
+                            continue;
+                        }
                         if let Some(g) = &mr.gdb {
                             let running = !mr.exited
                                 && !matches!(read_proc_state_char(mr.pid), Some('t' | 'T') | None);
@@ -345,6 +441,13 @@ async fn execute_on_node(
                             }
                         }
                     }
+                }
+            }
+
+            for r in core_reload_ranks {
+                match mgr.ensure_gdb_for_rank(r).await {
+                    Ok(g) => gdb_targets.push((r, g, 0)),
+                    Err(e) => no_stack.push((r, format!("{e:#}"))),
                 }
             }
 
@@ -580,12 +683,28 @@ async fn execute_on_node(
         DownstreamCmd::EvaluateExpr { expr } => {
             let mut out = Vec::new();
             for r in ranks_vec {
-                let pid = mgr.ranks.lock().await.get(&r).map(|m| m.pid).unwrap_or(0);
+                let (pid, is_core) = mgr
+                    .ranks
+                    .lock()
+                    .await
+                    .get(&r)
+                    .map(|m| (m.pid, m.core_path.is_some()))
+                    .unwrap_or((0, false));
+                let assign_pair = expr
+                    .strip_prefix("__mpidbg_assign__ ")
+                    .and_then(|rest| rest.split_once('\x1f'));
+                if is_core && assign_pair.is_some() {
+                    out.push((
+                        RankSet::singleton(r),
+                        AggregatedPayload::Error {
+                            message: "core-file session is read-only (cannot modify variables)"
+                                .into(),
+                        },
+                    ));
+                    continue;
+                }
                 match mgr.ensure_gdb_for_rank(r).await {
                     Ok(g) => {
-                        let assign_pair = expr
-                            .strip_prefix("__mpidbg_assign__ ")
-                            .and_then(|rest| rest.split_once('\x1f'));
                         let mut eval_res = if let Some((lhs, rhs)) = assign_pair {
                             g.assign_variable(lhs, rhs).await
                         } else {
@@ -1201,18 +1320,23 @@ async fn execute_on_node(
         DownstreamCmd::ListGlobals => {
             let mut out = Vec::new();
             for r in ranks_vec {
-                let (pid, existing_gdb, is_rr) = {
+                let (pid, existing_gdb, is_rr, is_core) = {
                     let guard = mgr.ranks.lock().await;
                     match guard.get(&r) {
-                        Some(m) => (m.pid, m.gdb.clone(), m.rr_port.is_some()),
-                        None => (0, None, false),
+                        Some(m) => (
+                            m.pid,
+                            m.gdb.clone(),
+                            m.rr_port.is_some(),
+                            m.core_path.is_some(),
+                        ),
+                        None => (0, None, false, false),
                     }
                 };
                 // Prefer reading `/proc/<pid>/mem` directly without spawning GDB (`WI-089`);
-                // only use GDB when already attached or under `rr replay`.
+                // only use GDB when already attached, under `rr replay`, or reading a core file.
                 let gdb_opt = if let Some(g) = existing_gdb {
                     Some(g)
-                } else if is_rr {
+                } else if is_rr || is_core {
                     mgr.ensure_gdb_for_rank(r).await.ok()
                 } else {
                     None
@@ -1402,7 +1526,7 @@ async fn select_rank_frame(
         if let Ok(tlist) = g.thread_list().await {
             if let Some((main_id, _, _)) = tlist
                 .iter()
-                .find(|(_, lwp, _)| *lwp == Some(pid))
+                .find(|(_, lwp, _)| pid != 0 && *lwp == Some(pid))
                 .or_else(|| tlist.iter().find(|(id, _, _)| id == "1"))
             {
                 let _ = g.select_thread(main_id).await;

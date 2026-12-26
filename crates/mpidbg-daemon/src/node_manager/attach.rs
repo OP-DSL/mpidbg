@@ -303,3 +303,115 @@ async fn run_attach_node_daemon(
     mgr.cleanup_and_shutdown(true).await;
     Ok(())
 }
+
+fn core_fatal_signal_meaning(sig: &str) -> Option<&'static str> {
+    match sig {
+        "SIGSEGV" => Some("Segmentation fault"),
+        "SIGABRT" => Some("Aborted"),
+        "SIGBUS" => Some("Bus error"),
+        "SIGFPE" => Some("Arithmetic exception"),
+        "SIGILL" => Some("Illegal instruction"),
+        "SIGSYS" => Some("Bad system call"),
+        "SIGTRAP" => Some("Trace/breakpoint trap"),
+        "SIGXCPU" => Some("CPU time limit exceeded"),
+        "SIGXFSZ" => Some("File size limit exceeded"),
+        _ => None,
+    }
+}
+
+/// Runs a single local node daemon serving post-mortem ELF core files (`mpidbg core`).
+pub async fn run_core_node_daemon(
+    coord_addr: SocketAddr,
+    exe_path: PathBuf,
+    rank_cores: Vec<(u32, PathBuf)>,
+    auth_token: [u8; 32],
+) -> Result<()> {
+    if rank_cores.is_empty() {
+        bail!("--core-session requires at least one <rank>=<core_path> argument");
+    }
+    let host = local_hostname();
+    let my_ip = resolve_cluster_host_ip(&host);
+    let mgr = NodeRankManager::new(Vec::new());
+
+    let mut initial_set = RankSet::empty();
+    for &(rank, _) in &rank_cores {
+        initial_set.insert(rank);
+    }
+
+    let par = attach_parallelism();
+    let sem = Arc::new(tokio::sync::Semaphore::new(par));
+    let mut set = tokio::task::JoinSet::new();
+    for (rank, core_path) in rank_cores {
+        let mgr_r = Arc::clone(&mgr);
+        let exe_r = exe_path.clone();
+        let sem_r = Arc::clone(&sem);
+        set.spawn(async move {
+            let _permit = sem_r.acquire().await;
+            let res = mgr_r.register_core_rank(rank, exe_r, core_path).await;
+            (rank, res)
+        });
+    }
+
+    let mut pending_stop_events = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        let (rank, res) = joined.context("core rank registration task panicked")?;
+        let (top_frame, sig) = res?;
+        pending_stop_events.push((rank, top_frame, sig));
+    }
+    pending_stop_events.sort_by_key(|(r, _, _)| *r);
+
+    let agent = TreeNodeAgent::connect(
+        coord_addr,
+        &my_ip,
+        host,
+        initial_set,
+        Duration::from_millis(12),
+        auth_token,
+        Arc::new(ArcNodeRankManager(Arc::clone(&mgr))),
+    )
+    .await?;
+    spawn_orphan_guard(&agent, Arc::clone(&mgr), false);
+    mgr.set_agent(agent.clone());
+
+    for (rank, top_frame, sig) in pending_stop_events {
+        let reason = match sig {
+            Some(ref s) => {
+                if let Some(meaning) = core_fatal_signal_meaning(s) {
+                    StopReason::SignalReceived {
+                        signal_name: s.clone(),
+                        meaning: meaning.to_string(),
+                    }
+                } else {
+                    StopReason::StartupHold
+                }
+            }
+            None => StopReason::StartupHold,
+        };
+        agent.emit_async_event(
+            RankSet::singleton(rank),
+            AggregatedPayload::Stopped { reason, top_frame },
+        );
+    }
+
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+    tokio::select! {
+        _ = async {
+            if let Some(ref mut s) = sigterm {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+        _ = async {
+            if let Some(ref mut s) = sigint {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+    }
+    mgr.cleanup_and_shutdown(false).await;
+    Ok(())
+}

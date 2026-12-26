@@ -114,6 +114,6 @@ The C compiler builds the preload libraries: `$CC` if set, otherwise `gcc`. With
 Releases also have an `aarch64` tarball (`...-aarch64-unknown-linux-gnu-experimental.tar.gz`) and wheel. CI builds and
 runs the unit tests, Open MPI scenario suite, and core CPU E2E suite on native `ubuntu-24.04-arm` runners (single node,
 Open MPI 4.1, 4 KB pages, no Slurm or GPU); `mpidbg` has not yet been tested on an ARM HPC cluster (e.g. Grace-Hopper /
-64 KB pages). Stop events sample top frames natively via `PTRACE_GETREGSET` and the frame-pointer chain; full
-multi-frame backtraces fall back to GDB (with a one-time notice shown in CLI output, TUI logs, and digests). Reports are
+64 KB pages). Stack sampling uses the native Linux `aarch64` `.eh_frame` CFI unwinder (with AAPCS64 frame-pointer
+fallback and `rt_sigreturn` frame recovery); set `MPIDBG_FORCE_GDB_STACKS=1` to force GDB backtraces. Reports are
 welcome.
