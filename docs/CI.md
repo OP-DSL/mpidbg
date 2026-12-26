@@ -1,14 +1,15 @@
 # Continuous integration
 
 GitHub Actions workflows in `.github/workflows/`. Everything that can run on a hosted runner does; the
-rest (GPUs, real multi-node Slurm, Cray MPICH, and `aarch64` runtime tests) is covered by cluster testing.
+rest (GPUs, real multi-node Slurm, and Cray MPICH) is covered by cluster testing.
 
 | Workflow | When | What it checks | Gate? |
 |---|---|---|---|
 | `ci.yml` / Lint | push, PR | `cargo fmt --check`, `cargo clippy --locked -D warnings` (pinned toolchain), `aarch64` cross-check (`-D warnings`), Python and shell script syntax, and third-party crate SPDX license allow-list check (`packaging/generate_third_party_notices.py --check`) | yes |
-| `ci.yml` / Build and unit tests | push, PR | `cargo build --workspace --all-targets`, `cargo test --workspace --lib --bins` on Ubuntu 22.04 and 24.04; verifies the debugger binaries link **no** forbidden host libraries (ncurses, ssl, zmq, libdw, libelf, libunwind, bfd, PMIx) | yes |
-| `mpi.yml` / scenarios | push, PR, nightly | the full `tests/scenarios/` suite (crash, assert, divide by zero, stack overflow, early exit, hang, deadlock, mismatched collective, tag mismatch, NaN) against **Open MPI** on Ubuntu 22.04 and 24.04 and **MPICH** (22.04) | yes |
+| `ci.yml` / Build and unit tests | push, PR | `cargo build --workspace --all-targets`, `cargo test --workspace --lib --bins` on Ubuntu 22.04, 24.04, and `ubuntu-24.04-arm`; verifies the debugger binaries link **no** forbidden host libraries (ncurses, ssl, zmq, libdw, libelf, libunwind, bfd, PMIx) | yes |
+| `mpi.yml` / scenarios | push, PR, nightly | the full `tests/scenarios/` suite (crash, assert, divide by zero, stack overflow, early exit, hang, deadlock, mismatched collective, tag mismatch, NaN) against **Open MPI** on Ubuntu 22.04, 24.04, and `ubuntu-24.04-arm` and **MPICH** (22.04) | yes |
 | `mpi.yml` / end-to-end | push, PR, nightly | 25 core non-interactive E2E scripts (CLI session, message queues + TUI, Fortran PMPI, `diff-run`, provenance, raise, MCP, memory/heap checks, phase 8 & 9 hardening, read-only install, running stack, C++ unwind, PBS attach simulation), launch-mode rerun under **Yama `ptrace_scope=1`** (`PR_SET_PTRACER` narrowing), and TUI PTY tests (`e2e_tui_keys.sh`, `e2e_tui_session.sh`) | yes |
+| `mpi.yml` / end-to-end (aarch64) | push, PR, nightly | 26 core CPU E2E scripts (including `e2e_crash_triage` and `e2e_running_stack`), launch-mode rerun under **Yama `ptrace_scope=1`**, and TUI PTY tests on native `ubuntu-24.04-arm` with Open MPI | yes |
 | `mpi.yml` / end-to-end (extended) | push, PR, nightly | 10 additional CPU E2E scripts covering action points, watchpoints, sparklines + TUI (`e2e_sparklines_tui.py`), `compare`, OpenMP hybrid threads, orphan cleanup, `start-at`, Fortran suite, GDB DWARF-5 selection, and heap tracking + TUI (`e2e_heap_tui.py`) | yes |
 | `mpi.yml` / Python+MPI | push, PR, nightly | `tests/e2e_python_mpi.sh` live matrix across CPython **3.12**, **3.13**, **3.14**, and free-threaded **3.14t** (including worker-thread `co_tlbc` and tail-call interpreter frames) | yes |
 | `mpi.yml` / Tier-A | push, PR, nightly | the curated Tier-A corpus (`tests/tier_a_mbb/curated`) through `mpidbg --offline` against **Open MPI** on Ubuntu 22.04 and 24.04 (`tests/e2e_tier_a_mbb.sh`): false positives, misses, harness errors or under 90% line localisation fail the job. The scorecard is uploaded as the `tier-a-scorecard-<os>` artifact | yes |
@@ -56,5 +57,6 @@ otherwise `srun` (Cray). Set `MPIDBG_LAUNCHER` to override.
 - **Cray MPICH:** verified on HPE Cray EX systems. Open MPI 5 is covered by the nightly `ompi5.yml`.
 - **Multi-node Slurm:** needs containers or several machines. The tree/overlay logic is covered by the
   `tree_multinode` unit-level test; real multi-node runs are cluster tests.
-- **aarch64 behaviour:** `ci.yml` only cross-checks that it compiles, and `release.yml` builds it and starts the programs.
-  No workflow runs the tests on ARM.
+- **aarch64 multi-node / GPU / Slurm:** native `ubuntu-24.04-arm` CI runs the unit tests, Open MPI scenario suite, and
+  core CPU E2E suite (single node, 4 KB pages). ARM clusters (e.g. Grace-Hopper, 64 KB pages, Slurm, GPU) are not covered
+  in hosted CI.

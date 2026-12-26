@@ -32,6 +32,7 @@ jobs:
       matrix:
         include:
           - { mpi: Open MPI, os: ubuntu-24.04, pkgs: "openmpi-bin libopenmpi-dev", experimental: false }
+          - { mpi: Open MPI, os: ubuntu-24.04-arm, pkgs: "openmpi-bin libopenmpi-dev", experimental: false }
           - { mpi: Open MPI, os: ubuntu-22.04, pkgs: "openmpi-bin libopenmpi-dev", experimental: false }
           # MPICH (Hydra launcher) differs from Open MPI in stacks, abort behaviour and message-queue support, so some
           # scenario lines are tagged (`expect@ompi:`). Ubuntu 24.04's MPICH 4.2 is built
@@ -141,6 +142,52 @@ jobs:
       - name: Launch mode under Yama ptrace_scope=1 (PR_SET_PTRACER narrowed to the node daemon)
         # Every other step runs with ptrace_scope=0, where the narrowed ptracer makes no difference.
         # Attach mode is left out: under scope 1 it needs scope 0 or CAP_SYS_PTRACE by design.
+        run: |
+          sudo sysctl -w kernel.yama.ptrace_scope=1
+          status=0
+          for t in e2e_start_main e2e_msgq_deadlock e2e_step_diverge; do
+            echo "::group::$t (ptrace_scope=1)"
+            ./tests/$t.sh || { echo "::warning::$t failed under ptrace_scope=1"; status=1; }
+            echo "::endgroup::"
+          done
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+          exit $status
+      - name: Terminal UI on a pseudo-terminal (key bindings, panes, resize)
+        run: |
+          ./tests/e2e_tui_keys.sh
+          ./tests/e2e_tui_session.sh
+
+  e2e-aarch64:
+    name: End-to-end scripts (Open MPI, aarch64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e-aarch64
+      - name: Install gdb, compilers and Open MPI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdb gcc g++ gfortran make openmpi-bin libopenmpi-dev python3
+      - name: Record ARM64 host details
+        run: |
+          uname -a
+          echo "PAGESIZE=$(getconf PAGESIZE)"
+          gdb --version | head -1
+          mpirun --version | head -2
+      - run: sudo sysctl -w kernel.yama.ptrace_scope=0
+      - name: Core CPU E2E scripts on native aarch64
+        run: |
+          status=0
+          for t in e2e_cli_session e2e_msgq_deadlock e2e_start_main e2e_step_diverge e2e_array_viewer e2e_communicators e2e_attach_pbs_sim e2e_diff_run e2e_collective_site e2e_wrong_round e2e_provenance e2e_raise e2e_diff_run_lib e2e_readonly_install e2e_fortran_msgq e2e_mcp e2e_memory_phase8 e2e_cpp_unwind e2e_heap_check_and_ptrinfo e2e_heap_custom_mmap_lang e2e_heap_attach_and_static e2e_heap_robustness e2e_phase8_bugfixes e2e_phase9_hardening e2e_running_stack e2e_crash_triage; do
+            echo "::group::$t"
+            ./tests/$t.sh || { echo "::warning::$t failed"; status=1; }
+            echo "::endgroup::"
+          done
+          exit $status
+      - name: Launch mode under Yama ptrace_scope=1 (PR_SET_PTRACER narrowed to the node daemon)
         run: |
           sudo sysctl -w kernel.yama.ptrace_scope=1
           status=0

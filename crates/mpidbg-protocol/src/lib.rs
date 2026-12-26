@@ -29,13 +29,15 @@ pub use security::{
 /// misdecode every later message instead of failing. The join handshake rejects a mismatched version, so any wire
 /// change must bump this (see `wire_layout_is_pinned_to_protocol_version`).
 ///
+/// - 6: `AggregatedPayload::Notice` appended for user-visible daemon notices (e.g. non-`x86_64`
+///   GDB fallback, `WI-098`).
 /// - 5: Mutual HMAC-SHA256 challenge-response handshake and per-frame HMAC-SHA256 authentication
 ///   over directional session keys; raw `auth_token` removed from `JoinRequest`/`ChildAttach` (`WI-101`).
 /// - 4: `total_sites` field added to `HeapSampleWire` and `GpuMemorySampleWire` (`BUG-027`).
 /// - 3: Phase 8 memory debugging (`AggregatedPayload::PointerInfo` inserted before `SanitizerReport`,
 ///   `StopReason::HeapError` before `Unknown`, two new `HeapSampleWire` fields, new `DownstreamCmd`s).
 /// - 2: first versioned layout.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// Maximum permitted wire frame payload (`64 MiB`) to guard against corrupt stream lengths.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -1211,6 +1213,10 @@ pub enum AggregatedPayload {
     Error {
         message: String,
     },
+    /// One-time user-visible notice from a node daemon (e.g. GDB stack fallback on non-`x86_64`).
+    Notice {
+        message: String,
+    },
 }
 
 /// Top-level wire message sent between tree nodes (`mpidbg-coord` <-> `mpidbg-daemon`).
@@ -1366,7 +1372,13 @@ mod tests {
             let bytes = bincode::serialize(v).expect("serialize");
             u32::from_le_bytes(bytes[..4].try_into().expect("tag"))
         }
-        assert_eq!(PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(
+            tag(&AggregatedPayload::Notice {
+                message: String::new()
+            }),
+            22
+        );
         // AggregatedPayload (replies): PointerInfo sits between HeapSample (12) and SanitizerReport (14).
         assert_eq!(tag(&AggregatedPayload::Ack), 1);
         assert_eq!(tag(&AggregatedPayload::Running), 4);

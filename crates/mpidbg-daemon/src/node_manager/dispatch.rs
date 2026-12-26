@@ -352,7 +352,8 @@ async fn execute_on_node(
                 // Non-x86_64 (e.g. aarch64) fallback (`WI-090`): never silently return empty
                 // stacks from the x86_64-only fast unwinder; attach GDB lazily (bounded by
                 // `MPIDBG_GDB_ATTACH_PAR` / `MPIDBG_MAX_GDB_PER_NODE`) and collect real stacks.
-                log_fast_unwinder_fallback_once();
+                let fallback_ids: Vec<u32> = gdb_fallback_ranks.iter().map(|(r, _)| *r).collect();
+                mgr.notify_fast_unwinder_fallback_once(&fallback_ids);
                 // A running rank is sampled by a GDB that lets go of it again (`BUG-029`); a stopped one
                 // keeps its GDB for the commands that follow. Each sample is its own task: dropping
                 // it half-way would leave the rank under a GDB nobody owns.
@@ -1059,7 +1060,7 @@ async fn execute_on_node(
                         .ok()
                         .flatten();
                     } else {
-                        log_fast_unwinder_fallback_once();
+                        mgr.notify_fast_unwinder_fallback_once(&[r]);
                         let m = Arc::clone(&mgr);
                         let sampled = tokio::spawn(async move {
                             m.sample_running_rank(r, 64, ThreadScope::Main).await

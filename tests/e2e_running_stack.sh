@@ -47,8 +47,10 @@ printf 'set wait-timeout 1\n-continue\nbt\nbt\nset wait-timeout 40\nwait\nranks\
 timeout 90 ./target/debug/mpidbg --batch -x "${W}/bt.dbg" run -- ${L} 2 "${W}/ticker" "${W}/ticks" > "${W}/bt.out" 2>&1 || true
 [ "$(wc -l < "${W}/ticks")" -eq 20 ] || fail "the job stopped at tick $(wc -l < "${W}/ticks") of 20" bt
 [ "$(grep -c '^\[#0\] main' "${W}/bt.out")" -ge 2 ] || fail "bt on the running job shows no stack" bt
+grep -Fq "note: " "${W}/bt.out" || fail "fallback notice missing from CLI output" bt
+grep -Fq "using GDB backtraces" "${W}/bt.out" || fail "fallback notice wording missing from CLI output" bt
 grep -Eq '^\[0-1\]: exited' "${W}/bt.out" || fail "the ranks did not exit" bt
-echo "  ok: two stacks shown, all 20 ticks written, both ranks exited"
+echo "  ok: two stacks shown, fallback notice printed, all 20 ticks written, both ranks exited"
 
 echo "=== Suite 2: one rank reaches MPI_Init 12 s late; start-up is sampled meanwhile and still finishes"
 printf 'ranks\ncontinue\nranks\nquit\n' > "${W}/init.dbg"
@@ -94,4 +96,46 @@ timeout 60 ./target/debug/mpidbg --batch -x "${W}/step.dbg" run -- ${L} 2 "${W}/
 grep -Fq 'No stack from [0-1]: running' "${W}/step.out" || fail "no explanation for the missing stack" step
 grep -Eq '^\[0-1\]: stopped in main \([^ ]*slow_step.c:7\)' "${W}/step.out" || fail "the step did not end on line 7" step
 echo "  ok: explained, and the step ended on the next line"
+
+echo "=== Suite 5: top frames at startup hold, interrupt, and crash trap + notice in --offline --agent digest"
+export MPIDBG_FORCE_GDB_STACKS=1
+cat > "${W}/stop_frames.c" <<'C'
+#include <mpi.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    MPI_Init(&argc, &argv);
+    sleep(3);
+    MPI_Finalize();
+    return 0;
+}
+C
+${MPICC_BIN} -g -O0 -fno-omit-frame-pointer -o "${W}/stop_frames" "${W}/stop_frames.c"
+printf 'ranks\nset wait-timeout 1\n-continue\ninterrupt\nranks\nkill\nquit\n' > "${W}/stops.dbg"
+timeout 60 ./target/debug/mpidbg --batch -x "${W}/stops.dbg" run -- ${L} 2 "${W}/stop_frames" > "${W}/stops.out" 2>&1 || true
+grep -Eq '^\[0-1\]: stopped in ' "${W}/stops.out" || fail "startup hold or interrupt missing top frame" stops
+# After interrupt, confirm a stopped frame is shown (not bare rank list with no frame).
+grep -Eq 'stopped in ' <<< "$(sed -n '/^+ interrupt/,/^+ kill/p' "${W}/stops.out")" || fail "interrupt reported no top frame" stops
+
+cat > "${W}/crash_test.c" <<'C'
+#include <mpi.h>
+int main(int argc, char **argv) {
+    MPI_Init(&argc, &argv);
+    int rank;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    if (rank == 1) {
+        volatile int *p = 0;
+        *p = 42;
+    }
+    MPI_Barrier(MPI_COMM_WORLD);
+    MPI_Finalize();
+    return 0;
+}
+C
+${MPICC_BIN} -g -O0 -fno-omit-frame-pointer -o "${W}/crash_test" "${W}/crash_test.c"
+timeout 60 ./target/debug/mpidbg --offline --agent -o "${W}/crash_rep" run -- ${L} 2 "${W}/crash_test" > "${W}/crash.out" 2>&1 || true
+[ -f "${W}/crash_rep.md" ] || fail "missing crash_rep.md digest" crash
+grep -Fq -- "- **Note:** " "${W}/crash_rep.md" || fail "fallback notice missing from agent digest" crash
+grep -Fq "using GDB backtraces" "${W}/crash_rep.md" || fail "fallback notice wording missing from agent digest" crash
+grep -Fq "crash_test.c:" "${W}/crash_rep.md" || fail "crash top frame location missing from agent digest" crash
+echo "  ok: top frames reported at startup hold, interrupt, and crash trap; notice present in digest"
 echo "=== BUG-029/BUG-031 E2E running stack PASSED ==="

@@ -273,6 +273,8 @@ impl SessionController {
             heap_custom_allocs: Vec::new(),
             exit_status: HashMap::new(),
             stop_notes: HashMap::new(),
+            notices: Vec::new(),
+            shown_notice_count: 0,
             breakpoints: HashMap::new(),
             preload_libs: Vec::new(),
             barriers: HashMap::new(),

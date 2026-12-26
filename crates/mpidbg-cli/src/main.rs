@@ -561,6 +561,7 @@ async fn main() -> Result<()> {
         if let CommandOutcome::Output(text) = out {
             println!("{text}");
         }
+        print_session_notices(&engine, recorder.as_ref());
     }
 
     // 1. Execute any `-x <script.dbg>` command files in order
@@ -614,6 +615,7 @@ async fn main() -> Result<()> {
                 }
                 Err(err) if soft => println!("error: {err:#}"),
                 Err(err) => {
+                    print_session_notices(&engine, recorder.as_ref());
                     // Ensure clean shutdown of any live job before returning non-zero exit code!
                     engine.shutdown_all().await;
                     anyhow::bail!(
@@ -623,6 +625,7 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+            print_session_notices(&engine, recorder.as_ref());
         }
         if quit_requested {
             break;
@@ -639,6 +642,7 @@ async fn main() -> Result<()> {
         if cli.command_files.is_empty() && !io::stdin().is_terminal() {
             run_repl_loop(&mut engine, true, recorder.as_ref()).await?;
         }
+        print_session_notices(&engine, recorder.as_ref());
         engine.shutdown_all().await;
         write_logbook(&cli, recorder.as_ref());
         return Ok(());
@@ -652,6 +656,20 @@ async fn main() -> Result<()> {
     let res = run_repl_loop(&mut engine, false, recorder.as_ref()).await;
     write_logbook(&cli, recorder.as_ref());
     res
+}
+
+fn print_session_notices(
+    engine: &CommandEngine,
+    recorder: Option<&mpidbg_coord::offline::LogbookRecorder>,
+) {
+    if let Some(sess) = engine.session() {
+        for note in sess.drain_unshown_notices() {
+            println!("note: {note}");
+            if let Some(r) = recorder {
+                r.add_notice(&note);
+            }
+        }
+    }
 }
 
 fn write_logbook(cli: &Cli, rec: Option<&mpidbg_coord::offline::LogbookRecorder>) {
@@ -831,6 +849,7 @@ async fn run_repl_loop(
                 return Ok(());
             }
             Err(err) => {
+                print_session_notices(engine, recorder);
                 if fail_fast {
                     engine.shutdown_all().await;
                     return Err(err);
@@ -838,8 +857,10 @@ async fn run_repl_loop(
                 eprintln!("error: {err:#}");
             }
         }
+        print_session_notices(engine, recorder);
     }
 
+    print_session_notices(engine, recorder);
     engine.shutdown_all().await;
     Ok(())
 }

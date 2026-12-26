@@ -79,6 +79,11 @@ pub enum SessionEvent {
         ranks: RankSet,
         reason: String,
     },
+    /// One-time user-visible notice from a node daemon (e.g. non-`x86_64` GDB fallback, `WI-098`).
+    Notice {
+        ranks: RankSet,
+        message: String,
+    },
 }
 
 /// Structured heap error captured from `--heap-check` (`WI-079`).
@@ -111,6 +116,10 @@ pub(super) struct SessionSharedState {
     pub(super) exit_status: HashMap<u32, String>,
     /// Why a rank stopped when it is not a fault, e.g. a watchpoint hit with old/new value (`WI-028`).
     pub(super) stop_notes: HashMap<u32, String>,
+    /// Deduplicated user-visible daemon notices (e.g. non-`x86_64` GDB fallback, `WI-098`).
+    pub(super) notices: Vec<String>,
+    /// Number of entries in `notices` already surfaced to the interactive CLI.
+    pub(super) shown_notice_count: usize,
     pub(super) breakpoints: HashMap<u32, BreakSpec>,
     pub(super) preload_libs: Vec<PathBuf>,
     /// Barrierpoint id -> membership and arrivals (`WI-012`).
@@ -324,6 +333,8 @@ impl SessionController {
             heap_custom_allocs: opts.heap_custom_alloc.clone(),
             exit_status: HashMap::new(),
             stop_notes: HashMap::new(),
+            notices: Vec::new(),
+            shown_notice_count: 0,
             breakpoints: HashMap::new(),
             preload_libs: Vec::new(),
             barriers: HashMap::new(),
@@ -724,6 +735,20 @@ impl SessionController {
                             let _ =
                                 events_tx.send(SessionEvent::NodeDisconnected { ranks, reason });
                         }
+                        AggregatedPayload::Notice { message } => {
+                            let is_new = {
+                                let mut st = shared.lock().unwrap();
+                                if st.notices.iter().any(|n| n == &message) {
+                                    false
+                                } else {
+                                    st.notices.push(message.clone());
+                                    true
+                                }
+                            };
+                            if is_new {
+                                let _ = events_tx.send(SessionEvent::Notice { ranks, message });
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -840,6 +865,22 @@ impl SessionController {
     /// Signal (and meaning) that made each faulting rank stop.
     pub fn stop_notes(&self) -> HashMap<u32, String> {
         self.state.lock().unwrap().stop_notes.clone()
+    }
+
+    /// Deduplicated user-visible daemon notices collected in this session (`WI-098`).
+    pub fn notices(&self) -> Vec<String> {
+        self.state.lock().unwrap().notices.clone()
+    }
+
+    /// Returns daemon notices not yet printed by the CLI and marks them as shown.
+    pub fn drain_unshown_notices(&self) -> Vec<String> {
+        let mut st = self.state.lock().unwrap();
+        if st.shown_notice_count >= st.notices.len() {
+            return Vec::new();
+        }
+        let out = st.notices[st.shown_notice_count..].to_vec();
+        st.shown_notice_count = st.notices.len();
+        out
     }
 
     pub fn exit_statuses(&self) -> HashMap<u32, String> {
@@ -1861,6 +1902,8 @@ impl SessionController {
                 heap_custom_allocs: Vec::new(),
                 exit_status: HashMap::new(),
                 stop_notes: HashMap::new(),
+                notices: Vec::new(),
+                shown_notice_count: 0,
                 breakpoints: HashMap::new(),
                 preload_libs: Vec::new(),
                 barriers: HashMap::new(),

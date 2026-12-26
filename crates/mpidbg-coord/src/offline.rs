@@ -135,6 +135,9 @@ pub struct Logbook {
     /// Batch-scheduler job metadata (PBS or Slurm), when available (`WI-030`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler_job: Option<crate::scheduler::SchedulerJobInfo>,
+    /// One-time user-visible daemon notices (e.g. non-`x86_64` GDB fallback, `WI-098`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 /// Incrementally built logbook shared with the event collector task.
@@ -170,6 +173,7 @@ impl LogbookRecorder {
                 leak_report: None,
                 leak_report_csv: None,
                 scheduler_job: crate::scheduler::SchedulerJobInfo::from_env(),
+                notices: Vec::new(),
             })),
         }
     }
@@ -178,6 +182,14 @@ impl LogbookRecorder {
         let mut lb = self.inner.lock().unwrap();
         lb.leak_report = Some(report);
         lb.leak_report_csv = csv_path;
+    }
+
+    pub fn add_notice(&self, msg: impl Into<String>) {
+        let msg = msg.into();
+        let mut lb = self.inner.lock().unwrap();
+        if !lb.notices.iter().any(|n| n == &msg) {
+            lb.notices.push(msg);
+        }
     }
 
     fn t(&self) -> f64 {
@@ -279,6 +291,10 @@ impl LogbookRecorder {
                             format_rank_ranges(&ranks)
                         ),
                     ),
+                    Ok(SessionEvent::Notice { message, .. }) => {
+                        rec.add_notice(&message);
+                        rec.log("note", &message);
+                    }
                     Ok(SessionEvent::TargetOutput {
                         is_stderr, line, ..
                     }) => {
@@ -303,11 +319,17 @@ impl LogbookRecorder {
         let ws = sess.with_psets(|ps| ps.world_size());
         let nodes = sess.coordinator().registered_nodes().len();
         let sched = sess.scheduler_job();
+        let notices = sess.notices();
         let mut lb = self.inner.lock().unwrap();
         lb.world_size = ws;
         lb.nodes = nodes;
         if sched.is_some() {
             lb.scheduler_job = sched;
+        }
+        for n in notices {
+            if !lb.notices.iter().any(|e| e == &n) {
+                lb.notices.push(n);
+            }
         }
     }
 
@@ -1329,6 +1351,9 @@ pub async fn run_offline(
             }
         }
     }
+    for n in sess.notices() {
+        rec.add_notice(n);
+    }
     result
 }
 
@@ -1471,6 +1496,13 @@ td.k{{white-space:nowrap;color:var(--muted)}}</style></head><body>"
         "<div class=\"card\"><b>Outcome:</b> {}</div>",
         esc(&lb.outcome_detail)
     );
+    if !lb.notices.is_empty() {
+        let _ = write!(h, "<ul>");
+        for n in &lb.notices {
+            let _ = write!(h, "<li><b>Note:</b> {}</li>", esc(n));
+        }
+        let _ = write!(h, "</ul>");
+    }
     if let Some(rc) = &lb.root_cause {
         let _ = write!(
             h,
@@ -1631,6 +1663,8 @@ pub struct AgentDigestJson {
     pub leak_report_csv: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler_job: Option<crate::scheduler::SchedulerJobInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 fn is_silent_nonzero_exit(lb: &Logbook) -> bool {
@@ -1940,6 +1974,7 @@ pub fn build_agent_digest_json(lb: &Logbook) -> AgentDigestJson {
         leak_report: lb.leak_report.clone(),
         leak_report_csv: lb.leak_report_csv.clone(),
         scheduler_job: lb.scheduler_job.clone(),
+        notices: lb.notices.clone(),
     }
 }
 
@@ -1967,6 +2002,9 @@ pub fn render_agent_digest(lb: &Logbook) -> String {
         let _ = writeln!(md, "- **Scheduler:** {}{nf}", j.summary());
     }
     let _ = writeln!(md, "- **Launch:** `{}`", lb.launch.join(" "));
+    for n in &lb.notices {
+        let _ = writeln!(md, "- **Note:** {n}");
+    }
 
     if let Some(rc) = &lb.root_cause {
         let _ = writeln!(md, "\n## 1. Root Cause (`{}`)", rc.kind);
@@ -2470,5 +2508,25 @@ mod tests {
         assert_eq!(dj.optimized_out_fraction.as_deref(), Some("1/5"));
         assert!(dj.sites.iter().any(|s| s.contains("MPI_Barrier")));
         assert_eq!(dj.mpi_state.deadlock_cycles.len(), 1);
+    }
+
+    #[test]
+    fn notices_appear_in_digest_html_and_omit_when_empty() {
+        let rec_empty = LogbookRecorder::new("offline", vec!["mpirun".into(), "./app".into()]);
+        let dj_empty = build_agent_digest_json(&rec_empty.finish());
+        let json_empty = serde_json::to_string(&dj_empty).unwrap();
+        assert!(!json_empty.contains("\"notices\""));
+
+        let rec = LogbookRecorder::new("offline", vec!["mpirun".into(), "./app".into()]);
+        rec.add_notice("fast native stack unwinder is x86_64-Linux-only; using GDB backtraces");
+        rec.add_notice("fast native stack unwinder is x86_64-Linux-only; using GDB backtraces");
+        let lb = rec.finish();
+        assert_eq!(lb.notices.len(), 1);
+        let md = render_agent_digest(&lb);
+        assert!(md.contains("- **Note:** fast native stack unwinder is x86_64-Linux-only"));
+        let html = render_html(&lb);
+        assert!(html.contains("<b>Note:</b> fast native stack unwinder is x86_64-Linux-only"));
+        let dj = build_agent_digest_json(&lb);
+        assert_eq!(dj.notices.len(), 1);
     }
 }
