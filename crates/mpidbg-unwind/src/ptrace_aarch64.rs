@@ -63,19 +63,23 @@ pub fn walk_aarch64_raw_pcs(
     } else {
         None
     };
-    let mut prev_was_sigret = false;
     if lr != 0 && Some(lr) != saved_lr {
         let lr_sigret = is_aarch64_rt_sigreturn_code(&read_u64, lr);
-        let lookup = if lr_sigret { lr } else { lr.saturating_sub(1) };
-        if is_exec(lookup) {
-            out.push((lr, lr_sigret));
-            prev_was_sigret = lr_sigret;
+        if lr_sigret {
+            out.push((lr, true));
+            return out;
+        }
+        if is_exec(lr.saturating_sub(1)) {
+            out.push((lr, false));
         }
     }
 
     // Walk AAPCS64 frame records `(next_fp, ret_addr)` at `fp` and `fp + 8`.
     // Do NOT require `next_fp > cur_fp`: `crash_guard.so` runs on `sigaltstack` in `.bss`, so
     // unwinding out of a signal handler can jump in either address direction.
+    // Stop at `__kernel_rt_sigreturn`: on AAPCS64 a faulting leaf function has no frame record,
+    // so `rt_sigframe.fp` skips it and lands on its caller; stopping here lets crash triage fall
+    // back to the kernel-saved `fault_pc` (`ucontext.pc`).
     let mut cur_fp = fp;
     let mut visited: Vec<u64> = Vec::with_capacity(max_depth.min(32));
     while out.len() < max_depth {
@@ -92,18 +96,14 @@ pub fn walk_aarch64_raw_pcs(
         if ret_addr == 0 {
             break;
         }
-        let is_sigret = is_aarch64_rt_sigreturn_code(&read_u64, ret_addr);
-        let exact = is_sigret || prev_was_sigret;
-        let lookup = if exact {
-            ret_addr
-        } else {
-            ret_addr.saturating_sub(1)
-        };
-        if !is_exec(lookup) {
+        if is_aarch64_rt_sigreturn_code(&read_u64, ret_addr) {
+            out.push((ret_addr, true));
             break;
         }
-        out.push((ret_addr, exact));
-        prev_was_sigret = is_sigret;
+        if !is_exec(ret_addr.saturating_sub(1)) {
+            break;
+        }
+        out.push((ret_addr, false));
         cur_fp = next_fp;
     }
 
@@ -418,5 +418,26 @@ mod tests {
             bad_mem.get(&a).copied()
         });
         assert_eq!(pcs2, vec![(0x41_0000, true)]);
+    }
+
+    #[test]
+    fn stops_at_rt_sigreturn_instead_of_skipping_leaf_fault_frame() {
+        let mut mem: HashMap<u64, u64> = HashMap::new();
+        let is_exec = |addr: u64| (0x40_0000..0x50_0000).contains(&addr);
+
+        let sigret = 0x90_0000; // [vdso]
+        mem.insert(sigret, 0xd400_0001_d280_1168); // mov x8, #139; svc #0
+        mem.insert(0x10_0020, 0x70_0020); // crash handler -> sigframe fp
+        mem.insert(0x10_0028, sigret); // crash handler saved LR = __kernel_rt_sigreturn
+        mem.insert(0x70_0020, 0);
+        mem.insert(0x70_0028, 0x44_0030); // caller (main) — must NOT be emitted
+
+        let pcs = walk_aarch64_raw_pcs(0x41_0000, 0x10_0020, 0x42_0010, 10, is_exec, |a| {
+            mem.get(&a).copied()
+        });
+        assert_eq!(
+            pcs,
+            vec![(0x41_0000, true), (0x42_0010, false), (sigret, true)]
+        );
     }
 }

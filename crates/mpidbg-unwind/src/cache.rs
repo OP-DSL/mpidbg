@@ -2198,23 +2198,63 @@ mod lld_layout_tests {
                     continue;
                 }
                 let elf = CachedElfModule::load(&bin).expect("load compiled ELF");
+                let diag = |code: i32| -> String {
+                    let (base, words) = match elf.main_code.as_ref() {
+                        Some((b, bytes)) => (
+                            *b,
+                            bytes
+                                .chunks(4)
+                                .filter_map(|c| Some(u32::from_le_bytes(c.try_into().ok()?)))
+                                .map(|w| format!("0x{w:08x}"))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        ),
+                        None => (0, String::new()),
+                    };
+                    let sites = if elf.is_aarch64 {
+                        elf.main_code
+                            .as_ref()
+                            .map(|(b, bytes)| {
+                                find_aarch64_return_sites(*b, bytes)
+                                    .into_iter()
+                                    .map(|s| {
+                                        let fr = elf.symbolize_svma(s.pc, s.pc, 0);
+                                        format!(
+                                            "(0x{:x}, {:?}, shared={}, line={:?})",
+                                            s.pc,
+                                            s.kind,
+                                            s.shared,
+                                            fr.first().and_then(|f| f.line)
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{comp} {tag}: return {code} site missing; base=0x{base:x} sites=[{sites}] code=[{words}]"
+                    )
+                };
                 let r2 = elf
                     .resolve_main_return_site(Some(2))
-                    .expect("return 2 site");
+                    .unwrap_or_else(|| panic!("{}", diag(2)));
                 assert!(
                     matches!(r2.line, Some(9..=10)),
                     "{comp} {tag}: expected lines 9..=10 (`report_a`/`return 2;`), got {r2:?}"
                 );
                 let r5 = elf
                     .resolve_main_return_site(Some(5))
-                    .expect("return 5 site");
+                    .unwrap_or_else(|| panic!("{}", diag(5)));
                 assert!(
                     matches!(r5.line, Some(13..=14)),
                     "{comp} {tag}: expected lines 13..=14 (`report_b`/`return 5;`), got {r5:?}"
                 );
                 let r9 = elf
                     .resolve_main_return_site(Some(9))
-                    .expect("return 9 site");
+                    .unwrap_or_else(|| panic!("{}", diag(9)));
                 assert!(
                     matches!(r9.line, Some(17..=18)),
                     "{comp} {tag}: expected lines 17..=18 (`report_c`/`return 9;`), got {r9:?}"

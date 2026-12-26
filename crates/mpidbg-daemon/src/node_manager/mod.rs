@@ -452,7 +452,10 @@ impl NodeRankManager {
     }
 }
 
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn sample_local_stack(
     pid: u32,
     max_depth: usize,
@@ -463,7 +466,10 @@ fn sample_local_stack(
         .unwrap_or_default()
 }
 
-#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 fn sample_local_stack(
     _pid: u32,
     _max_depth: usize,

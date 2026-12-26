@@ -111,7 +111,7 @@ int main(int argc, char **argv) {
 C
 ${MPICC_BIN} -g -O0 -fno-omit-frame-pointer -o "${W}/stop_frames" "${W}/stop_frames.c"
 printf 'ranks\nset wait-timeout 1\n-continue\ninterrupt\nranks\nkill\nquit\n' > "${W}/stops.dbg"
-timeout 60 ./target/debug/mpidbg --batch -x "${W}/stops.dbg" run --start-at mpi-init -- ${L} 2 "${W}/stop_frames" > "${W}/stops.out" 2>&1 || true
+timeout 60 ./target/debug/mpidbg --batch -x "${W}/stops.dbg" run -- ${L} 2 "${W}/stop_frames" > "${W}/stops.out" 2>&1 || true
 grep -Eq '^\[0-1\]: stopped in ' "${W}/stops.out" || fail "startup hold or interrupt missing top frame" stops
 # After interrupt, confirm a stopped frame is shown (not bare rank list with no frame).
 grep -Eq 'stopped in ' <<< "$(sed -n '/^+ interrupt/,/^+ kill/p' "${W}/stops.out")" || fail "interrupt reported no top frame" stops
