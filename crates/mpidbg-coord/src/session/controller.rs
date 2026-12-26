@@ -146,22 +146,22 @@ pub struct TraceRecord {
 pub const TRACE_LOG_CAPACITY: usize = 20_000;
 
 pub struct SessionController {
-    coord: Arc<TreeCoordinator>,
-    state: Arc<Mutex<SessionSharedState>>,
-    state_tick_tx: watch::Sender<u64>,
-    state_tick_rx: watch::Receiver<u64>,
-    events_tx: broadcast::Sender<SessionEvent>,
-    next_bkpt_id: AtomicU32,
-    launcher_child: Mutex<Option<Child>>,
-    attached_mode: bool,
+    pub(super) coord: Arc<TreeCoordinator>,
+    pub(super) state: Arc<Mutex<SessionSharedState>>,
+    pub(super) state_tick_tx: watch::Sender<u64>,
+    pub(super) state_tick_rx: watch::Receiver<u64>,
+    pub(super) events_tx: broadcast::Sender<SessionEvent>,
+    pub(super) next_bkpt_id: AtomicU32,
+    pub(super) launcher_child: Mutex<Option<Child>>,
+    pub(super) attached_mode: bool,
     /// `set show-system-threads on`: include MPI/network runtime helper threads in stack trees.
-    show_system_threads: std::sync::atomic::AtomicBool,
+    pub(super) show_system_threads: std::sync::atomic::AtomicBool,
     /// Thread qualifier of the command being executed (`@[0-3].omp print x`) (`WI-027`).
-    thread_scope: std::sync::Mutex<Option<mpidbg_protocol::ThreadSel>>,
+    pub(super) thread_scope: std::sync::Mutex<Option<mpidbg_protocol::ThreadSel>>,
     /// Instrumentation the job was launched with (`run --heap / --sanitizers`).
-    launch_opts: Mutex<LaunchOptions>,
+    pub(super) launch_opts: Mutex<LaunchOptions>,
     /// Batch-scheduler job metadata (PBS or Slurm), when running inside or attached to a job (`WI-030`).
-    scheduler_job: Option<crate::scheduler::SchedulerJobInfo>,
+    pub(super) scheduler_job: Option<crate::scheduler::SchedulerJobInfo>,
 }
 
 impl SessionController {

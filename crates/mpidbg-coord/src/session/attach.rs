@@ -312,5 +312,4 @@ impl SessionController {
             scheduler_job,
         })
     }
-
 }
