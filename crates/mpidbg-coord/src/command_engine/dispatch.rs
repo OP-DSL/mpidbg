@@ -887,7 +887,20 @@ impl CommandEngine {
                 let sess = self.require_session()?.clone();
                 let target = self.resolve_target(&sess, scoped.scope_pset.as_deref())?;
                 let traces_before = sess.trace_log(usize::MAX).len();
-                sess.continue_ranks(&target).await;
+                let replies = sess.continue_ranks(&target).await;
+                let mut refused: Vec<String> = Vec::new();
+                for (ranks, payload) in &replies {
+                    if let AggregatedPayload::Error { message } = payload {
+                        refused.push(format!("{}: {message}", format_rank_ranges(ranks)));
+                    }
+                }
+                if !refused.is_empty()
+                    && sess
+                        .with_psets(|ps| ps.running().intersection(&target))
+                        .is_empty()
+                {
+                    return Ok(CommandOutcome::Output(refused.join("\n")));
+                }
                 let started = std::time::Instant::now();
                 while let Err(e) = sess
                     .wait_until_target_stopped_or_exited(&target, self.exec_wait_timeout)

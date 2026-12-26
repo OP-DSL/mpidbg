@@ -3012,20 +3012,35 @@ int main(int argc, char **argv) {
         let _ = child.wait();
         for expected in ["leaf_pause", "middle_fn", "outer_fn", "main"] {
             if !names.contains(&expected) {
-                let dis = Command::new("objdump")
-                    .args(["-d", "-C"])
-                    .arg(&bin)
-                    .output()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                    .unwrap_or_default();
-                let wf = Command::new("readelf")
-                    .args(["-wf"])
-                    .arg(&bin)
-                    .output()
-                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                    .unwrap_or_default();
+                let elf = CachedElfModule::load(&bin).expect("reload cfi_test");
+                let mut diag = String::new();
+                if let Some((eh, parsed_hdr, bases)) = elf.eh_frame.as_ref() {
+                    let sym_lp = elf.symbols.iter().find(|s| s.name == "leaf_pause");
+                    if let Some(s) = sym_lp {
+                        let probe = s.start_svma + 0x20;
+                        let fde_res =
+                            if let Some(table) = parsed_hdr.as_ref().and_then(|h| h.table()) {
+                                table.fde_for_address(eh, bases, probe, EhFrame::cie_from_offset)
+                            } else {
+                                eh.fde_for_address(bases, probe, EhFrame::cie_from_offset)
+                            };
+                        match fde_res {
+                            Ok(fde) => {
+                                let ra = fde.cie().return_address_register();
+                                let mut uctx = UnwindContext::new();
+                                let row_res =
+                                    fde.unwind_info_for_address(eh, bases, &mut uctx, probe);
+                                diag.push_str(&format!(
+                                    "probe=0x{probe:x} ra={ra:?} row={:?}",
+                                    row_res.map(|r| (r.cfa().clone(), r.register(ra)))
+                                ));
+                            }
+                            Err(e) => diag.push_str(&format!("probe=0x{probe:x} fde_err={e:?}")),
+                        }
+                    }
+                }
                 panic!(
-                    "expected `{expected}` in aarch64 CFI stack, got: {names:?}\nframes={frames:#?}\n--- objdump ---\n{dis}\n--- readelf -wf ---\n{wf}"
+                    "expected `{expected}` in aarch64 CFI stack, got: {names:?}\n{diag}\nframes={frames:#?}"
                 );
             }
         }

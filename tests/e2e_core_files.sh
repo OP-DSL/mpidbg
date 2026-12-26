@@ -64,6 +64,7 @@ echo "ignore me" > "${W}/cores/notes.txt"
 echo "=== Suite 1: explicit core list via --batch"
 cat > "${W}/batch.dbg" <<'EOF'
 ranks
+focus $all
 stree
 why-diverged
 [3] locals
@@ -87,7 +88,7 @@ grep -q 'read-only' "${W}/s1.out" || fail "missing read-only error for mutating/
 echo "  ok: ranks, stree, why-diverged, locals, print, examine, and read-only guards verified"
 
 echo "=== Suite 2: directory discovery (ignoring notes.txt)"
-printf 'ranks\nstree\nquit\n' > "${W}/dir.dbg"
+printf 'ranks\nfocus $all\nstree\nquit\n' > "${W}/dir.dbg"
 timeout 60 ./target/debug/mpidbg --batch -x "${W}/dir.dbg" core \
     "${W}/core_app" "${W}/cores" > "${W}/s2.out" 2>&1 || fail "directory core batch failed" s2
 grep -q '\[0-2\]' "${W}/s2.out" || fail "expected ranks [0-2] grouped in worker_wait" s2
