@@ -2,7 +2,7 @@ use super::*;
 
 /// RAII slot reservation in the per-node GDB pool (`WI-102`), keeping `attached + in_flight`
 /// within `max_gdb_per_node` even when multiple attaches fail, time out, or are cancelled.
-struct InFlightAttachGuard {
+pub(super) struct InFlightAttachGuard {
     count: Option<Arc<AtomicUsize>>,
     notify: Option<Arc<Notify>>,
 }

@@ -42,8 +42,7 @@ mod lifecycle;
 mod memory;
 mod threads;
 
-use attach::attach_discovered_ranks_and_connect;
-use dispatch::{drain_trace_records, is_c_family_location, plant_action_point, take_partial_trace};
+use dispatch::{drain_trace_records, plant_action_point, take_partial_trace};
 use gdb_pool::{attach_parallelism, max_gdb_per_node_budget, AttachSigcontWatchdog};
 use lifecycle::{
     is_informational_gdb_log, is_sigint_stop, ptrace_seize_traceexec, resume_after_silent_stop,

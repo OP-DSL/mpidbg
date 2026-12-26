@@ -429,6 +429,18 @@ async fn run_mpidbg_subcommand(
         buf
     });
 
+    let wait_cancel = async {
+        loop {
+            let cancelled = *cancel_rx.borrow_and_update();
+            if cancelled {
+                break;
+            }
+            if cancel_rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
     tokio::select! {
         wait_res = child.wait() => {
             let status = wait_res.context("waiting for the mpidbg command")?;
@@ -453,7 +465,7 @@ async fn run_mpidbg_subcommand(
                 ),
             })
         }
-        _ = cancel_rx.wait_for(|&cancelled| cancelled) => {
+        _ = wait_cancel => {
             kill_process_group(pid);
             let _ = child.wait().await;
             out_task.abort();
