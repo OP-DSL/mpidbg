@@ -27,7 +27,7 @@ use std::ptr;
 /// Also checks `pc + 4` to tolerate a leading `bti c` or `nop`.
 pub fn is_aarch64_rt_sigreturn_code(read_u64: &impl Fn(u64) -> Option<u64>, pc: u64) -> bool {
     const MOV_X8_139_SVC_0: u64 = 0xd400_0001_d280_1168;
-    if pc == 0 || pc % 4 != 0 {
+    if pc == 0 || !pc.is_multiple_of(4) {
         return false;
     }
     read_u64(pc) == Some(MOV_X8_139_SVC_0) || read_u64(pc.wrapping_add(4)) == Some(MOV_X8_139_SVC_0)
@@ -58,7 +58,7 @@ pub fn walk_aarch64_raw_pcs(
     // Leaf-function capture: when stopped inside a frameless leaf (such as glibc `syscall()`),
     // `lr` holds the caller return address while `fp` still points to the caller's frame record
     // whose saved LR differs from `lr`.
-    let saved_lr = if fp != 0 && fp % 8 == 0 {
+    let saved_lr = if fp != 0 && fp.is_multiple_of(8) {
         read_u64(fp.wrapping_add(8))
     } else {
         None
@@ -83,7 +83,7 @@ pub fn walk_aarch64_raw_pcs(
     let mut cur_fp = fp;
     let mut visited: Vec<u64> = Vec::with_capacity(max_depth.min(32));
     while out.len() < max_depth {
-        if cur_fp == 0 || cur_fp % 8 != 0 || visited.contains(&cur_fp) {
+        if cur_fp == 0 || !cur_fp.is_multiple_of(8) || visited.contains(&cur_fp) {
             break;
         }
         visited.push(cur_fp);

@@ -1736,10 +1736,29 @@ fn find_aarch64_return_sites(base_svma: u64, code: &[u8]) -> Vec<ReturnSite> {
     let predecessors = |i: usize| -> usize {
         jumps_to.get(&i).map_or(0, |v| v.len()) + usize::from(i > 0 && falls_through(i - 1))
     };
-    // A call skipped by the conditional branch right before it, as in the inline stack-protector check
-    // (`b.eq ok; bl __stack_chk_fail; ok:`).
-    let is_guarded_call =
-        |i: usize| i > 0 && a64_branch(insns[i - 1], i - 1) == Some((i as i64 + 1, true));
+    // Index of the conditional branch skipping call `i`: GCC emits `b.eq ok; bl fail; ok:`,
+    // while Clang `-O0` inserts a redundant `b fail` (`b.eq ok; b fail; bl fail; ok:`).
+    let guard_branch_idx = |i: usize| -> Option<usize> {
+        if i > 0 && a64_branch(insns[i - 1], i - 1) == Some((i as i64 + 1, true)) {
+            Some(i - 1)
+        } else if i > 1
+            && a64_branch(insns[i - 1], i - 1) == Some((i as i64, false))
+            && a64_branch(insns[i - 2], i - 2) == Some((i as i64 + 1, true))
+        {
+            Some(i - 2)
+        } else {
+            None
+        }
+    };
+    // Inline stack-protector failure (`subs Xd, Xn, Xm; [mov ...;] b.eq ok; [b fail;] bl __stack_chk_fail; ok:`):
+    // `bl __stack_chk_fail` never returns, so it cannot produce or clobber the return value in `ok:`.
+    let is_stack_chk_fail = |i: usize| -> bool {
+        let Some(b) = guard_branch_idx(i) else {
+            return false;
+        };
+        (insns[b] & 0xff00_001f) == 0x5400_0000
+            && (b.saturating_sub(2)..b).any(|k| (insns[k] & 0xff20_0000) == 0xeb00_0000)
+    };
 
     // One step of the walk: the value is in `slot` after instruction `i` has run. `copied` is the copy
     // nearest to the `ret` outside the epilogue; a computed return is attributed to it.
@@ -1799,9 +1818,12 @@ fn find_aarch64_return_sites(base_svma: u64, code: &[u8]) -> Vec<ReturnSite> {
             shared: false,
         };
         if a64_is_call(w) {
+            if is_stack_chk_fail(i) {
+                continue;
+            }
             match slot {
                 // Live across the call in a register the call may overwrite: it does not return.
-                A64Slot::Reg(1..=18) if is_guarded_call(i) => continue,
+                A64Slot::Reg(1..=18) if guard_branch_idx(i).is_some() => continue,
                 // The callee's result, or a stack slot whose address it may have.
                 A64Slot::Reg(0..=18) | A64Slot::Stack(..) => {
                     sites.push(computed);
@@ -1961,6 +1983,33 @@ mod aarch64_return_tests {
                 (0x7e8, Some(0), true),
                 (0x840, Some(5), false),
                 (0x84c, Some(2), false),
+            ]
+        );
+    }
+
+    /// Clang `-O0` with `-fstack-protector-all` on Ubuntu 24.04 aarch64: keeps the return value
+    /// in `[sp, #12]` and inserts a redundant `b` before `bl __stack_chk_fail`.
+    #[test]
+    fn wi103_aarch64_clang_o0_with_stack_protector() {
+        let code = [
+            0xd10103ff, 0xa9037bfd, 0x9100c3fd, 0xf00000e8, 0xf947e908, 0xf9400108, 0xf81f83a8,
+            0xb81f43bf, 0xb81f03a0, 0xf9000fe1, 0xb85f03a8, 0x71000508, 0x540000ed, 0x14000001,
+            0xf9400fe8, 0xf9400500, 0x97ffff86, 0xb90013e0, 0x14000004, 0x2a1f03e8, 0xb90013e8,
+            0x14000001, 0xb94013e8, 0xb90017e8, 0xb94017e8, 0x71000508, 0x540000c1, 0x14000001,
+            0x94000025, 0x52800048, 0xb81f43a8, 0x14000014, 0xb94017e8, 0x71000908, 0x540000c1,
+            0x14000001, 0x94000032, 0x528000a8, 0xb81f43a8, 0x1400000c, 0xb94017e8, 0x71000d08,
+            0x540000e1, 0x14000001, 0xb94017e0, 0x9400003e, 0x52800128, 0xb81f43a8, 0x14000003,
+            0xb81f43bf, 0x14000001, 0xb85f43a8, 0xb9000fe8, 0xf85f83a9, 0xf00000e8, 0xf947e908,
+            0xf9400108, 0xeb090108, 0x54000060, 0x14000001, 0x97ffff5e, 0xb9400fe0, 0xa9437bfd,
+            0x910103ff, 0xd65f03c0,
+        ];
+        assert_eq!(
+            sites(0x8e8, &code),
+            [
+                (0x95c, Some(2), false),
+                (0x97c, Some(5), false),
+                (0x9a0, Some(9), false),
+                (0x9ac, Some(0), false),
             ]
         );
     }
