@@ -589,7 +589,7 @@ pub fn discover_core_files(inputs: &[PathBuf]) -> Result<Vec<(u32, PathBuf)>> {
                     dir_cores.push(std::fs::canonicalize(&p).unwrap_or(p));
                 }
             }
-            dir_cores.sort_by(|a, b| natural_key(a).cmp(&natural_key(b)));
+            dir_cores.sort_by_key(|a| natural_key(a));
             files.extend(dir_cores);
         } else if inp.is_file() {
             if !is_elf_core_file(inp) {

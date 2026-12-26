@@ -4,7 +4,8 @@
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use crate::cache::{
-    is_canonical_user_addr_aarch64, step_frame_pointer_aarch64, Aarch64UnwindRegs, NodeSymbolCache,
+    is_canonical_user_addr_aarch64, step_frame_pointer_aarch64, strip_pac_aarch64,
+    Aarch64UnwindRegs, NodeSymbolCache,
 };
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use crate::maps::ProcMaps;
@@ -211,6 +212,35 @@ impl PtraceSeizeGuard {
         Ok(out)
     }
 
+    fn get_pac_insn_mask(&self) -> u64 {
+        #[repr(C)]
+        #[derive(Default, Copy, Clone)]
+        struct UserPacMask {
+            data_mask: u64,
+            insn_mask: u64,
+        }
+        const NT_ARM_PAC_MASK: usize = 0x406;
+        let mut mask = UserPacMask::default();
+        let mut iov = libc::iovec {
+            iov_base: &mut mask as *mut UserPacMask as *mut libc::c_void,
+            iov_len: std::mem::size_of::<UserPacMask>(),
+        };
+        // SAFETY: `iov` points to a valid writable `UserPacMask` buffer for `NT_ARM_PAC_MASK`.
+        let rc = unsafe {
+            libc::ptrace(
+                libc::PTRACE_GETREGSET,
+                self.pid,
+                NT_ARM_PAC_MASK as *mut libc::c_void,
+                &mut iov as *mut libc::iovec as *mut libc::c_void,
+            )
+        };
+        if rc == 0 {
+            mask.insn_mask
+        } else {
+            0
+        }
+    }
+
     fn detach(&mut self) {
         if self.attached {
             // `PTRACE_INTERRUPT` stops in `PTRACE_EVENT_STOP`, where Linux `PTRACE_DETACH`
@@ -255,6 +285,7 @@ pub fn sample_process_stack(
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn step_rt_sigreturn_aarch64(
     sp: u64,
+    pac_insn_mask: u64,
     mut read_u64: impl FnMut(u64) -> Option<u64>,
 ) -> Option<Aarch64UnwindRegs> {
     // Kernel ABI: `struct rt_sigframe { siginfo_t info; ucontext_t uc; }` lives at `sp`.
@@ -266,7 +297,7 @@ fn step_rt_sigreturn_aarch64(
     let sp_addr = mcontext_base.checked_add(std::mem::offset_of!(libc::mcontext_t, sp) as u64)?;
     let pc_addr = mcontext_base.checked_add(std::mem::offset_of!(libc::mcontext_t, pc) as u64)?;
 
-    let restored_pc = read_u64(pc_addr)?;
+    let restored_pc = strip_pac_aarch64(read_u64(pc_addr)?, pac_insn_mask);
     let restored_sp = read_u64(sp_addr)?;
     if !is_canonical_user_addr_aarch64(restored_pc)
         || !restored_pc.is_multiple_of(4)
@@ -297,6 +328,7 @@ pub fn sample_process_stack_opts(
     let maps = ProcMaps::from_pid(pid)?;
     let mut guard = PtraceSeizeGuard::seize_and_interrupt(pid, keep_stopped)?;
     let mut cur_regs = guard.get_regs()?;
+    let pac_insn_mask = guard.get_pac_insn_mask();
     let mem_file = File::open(format!("/proc/{pid}/mem")).ok();
 
     let read_u64 = |addr: u64| -> Option<u64> {
@@ -343,7 +375,7 @@ pub fn sample_process_stack_opts(
             if step_idx != 0 {
                 return None;
             }
-            let lr = cur.lr()?;
+            let lr = strip_pac_aarch64(cur.lr()?, pac_insn_mask);
             if lr == 0 || lr == pc || !lr.is_multiple_of(4) {
                 return None;
             }
@@ -367,7 +399,7 @@ pub fn sample_process_stack_opts(
             });
             cur_regs
                 .sp()
-                .and_then(|sp| step_rt_sigreturn_aarch64(sp, read_u64))
+                .and_then(|sp| step_rt_sigreturn_aarch64(sp, pac_insn_mask, read_u64))
         } else if let Some((region, mod_path)) = maps.module_path_for(lookup_vaddr) {
             if let Ok(module) = cache.get_or_load(mod_path) {
                 let svma = module.vaddr_to_svma(lookup_vaddr, region);
@@ -378,8 +410,8 @@ pub fn sample_process_stack_opts(
                     break;
                 }
                 module
-                    .step_eh_frame_aarch64(svma, &cur_regs, read_u64)
-                    .or_else(|| step_frame_pointer_aarch64(&cur_regs, read_u64))
+                    .step_eh_frame_aarch64(svma, &cur_regs, pac_insn_mask, read_u64)
+                    .or_else(|| step_frame_pointer_aarch64(&cur_regs, pac_insn_mask, read_u64))
                     .or_else(|| leaf_lr_fallback(&cur_regs))
             } else {
                 frames.push(StackFrameWire {
@@ -390,7 +422,7 @@ pub fn sample_process_stack_opts(
                     fullname: None,
                     line: None,
                 });
-                step_frame_pointer_aarch64(&cur_regs, read_u64)
+                step_frame_pointer_aarch64(&cur_regs, pac_insn_mask, read_u64)
                     .or_else(|| leaf_lr_fallback(&cur_regs))
             }
         } else {
@@ -402,7 +434,8 @@ pub fn sample_process_stack_opts(
                 fullname: None,
                 line: None,
             });
-            step_frame_pointer_aarch64(&cur_regs, read_u64).or_else(|| leaf_lr_fallback(&cur_regs))
+            step_frame_pointer_aarch64(&cur_regs, pac_insn_mask, read_u64)
+                .or_else(|| leaf_lr_fallback(&cur_regs))
         };
 
         let Some(nr) = next_regs else {

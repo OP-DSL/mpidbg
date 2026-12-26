@@ -662,6 +662,7 @@ impl CachedElfModule {
         &self,
         svma: u64,
         cur: &Aarch64UnwindRegs,
+        pac_insn_mask: u64,
         mut read_u64: F,
     ) -> Option<Aarch64UnwindRegs>
     where
@@ -694,7 +695,7 @@ impl CachedElfModule {
                 {
                     val
                 } else {
-                    return step_frame_pointer_aarch64(cur, &mut read_u64);
+                    return step_frame_pointer_aarch64(cur, pac_insn_mask, &mut read_u64);
                 }
             }
         };
@@ -702,10 +703,10 @@ impl CachedElfModule {
             return None;
         }
 
-        let next =
+        let mut next =
             eval_row_registers_aarch64(eh, row, ra_reg, cfa, self.addr_size, cur, &mut read_u64)?;
 
-        let next_pc = next.pc()?;
+        let next_pc = strip_pac_aarch64(next.pc()?, pac_insn_mask);
         if !is_canonical_user_addr_aarch64(next_pc) || !next_pc.is_multiple_of(4) {
             return None;
         }
@@ -713,12 +714,23 @@ impl CachedElfModule {
         if Some(next_pc) == cur.pc() && next.sp() == cur.sp() {
             return None;
         }
+        next.pc = Some(next_pc);
         Some(next)
     }
 }
 
 fn is_canonical_user_addr(addr: u64) -> bool {
     (0x1000..=0x0000_7fff_ffff_ffff).contains(&addr)
+}
+
+/// Strips ARMv8.3 Pointer Authentication (PAC) tag bits from a user-space instruction address
+/// (bit 55 == 0) using the kernel-reported `NT_ARM_PAC_MASK.insn_mask`. No-op when `pac_insn_mask == 0`.
+pub(crate) fn strip_pac_aarch64(addr: u64, pac_insn_mask: u64) -> u64 {
+    if pac_insn_mask != 0 && (addr & (1u64 << 55)) == 0 {
+        addr & !pac_insn_mask
+    } else {
+        addr
+    }
 }
 
 /// Linux AArch64 48-bit user virtual address range (`libc`, `ld.so`, and stacks map around `0xffff_xxxx_xxxx`).
@@ -1029,6 +1041,7 @@ where
 /// Frame-pointer (`x29`/`x30`) fallback for JIT / vDSO / frameless-CFI frames on AArch64.
 pub fn step_frame_pointer_aarch64<F>(
     cur: &Aarch64UnwindRegs,
+    pac_insn_mask: u64,
     mut read_u64: F,
 ) -> Option<Aarch64UnwindRegs>
 where
@@ -1045,7 +1058,7 @@ where
         }
     }
     let saved_fp = read_u64(fp)?;
-    let ret_pc = read_u64(fp.wrapping_add(8))?;
+    let ret_pc = strip_pac_aarch64(read_u64(fp.wrapping_add(8))?, pac_insn_mask);
     if !is_canonical_user_addr_aarch64(ret_pc) || !ret_pc.is_multiple_of(4) {
         return None;
     }
@@ -2832,35 +2845,47 @@ mod lld_layout_tests {
         cur.regs[Aarch64UnwindRegs::X30] = Some(0x0000_ffff_f780_9999);
         cur.pc = Some(0x0000_ffff_f780_1000);
 
-        let next = step_frame_pointer_aarch64(&cur, |a| mem.get(&a).copied())
+        let next = step_frame_pointer_aarch64(&cur, 0, |a| mem.get(&a).copied())
             .expect("expected valid step to caller");
         assert_eq!(next.pc(), Some(ret1));
         assert_eq!(next.fp(), Some(fp2));
         assert_eq!(next.sp(), Some(fp1 + 16));
         assert_eq!(next.lr(), None);
 
-        let next2 = step_frame_pointer_aarch64(&next, |a| mem.get(&a).copied())
+        let next2 = step_frame_pointer_aarch64(&next, 0, |a| mem.get(&a).copied())
             .expect("expected second valid step");
         assert_eq!(next2.pc(), Some(ret2));
         assert_eq!(next2.fp(), Some(0));
-        assert!(step_frame_pointer_aarch64(&next2, |a| mem.get(&a).copied()).is_none());
+        assert!(step_frame_pointer_aarch64(&next2, 0, |a| mem.get(&a).copied()).is_none());
+
+        // Strip ARMv8.3 PAC tag bits from user-space return address when `pac_insn_mask != 0`.
+        let pac_mask = 0xff7f_0000_0000_0000u64;
+        let mut pac_mem = mem.clone();
+        pac_mem.insert(fp1 + 8, 0x3a52_ffff_f780_1234);
+        assert_eq!(
+            strip_pac_aarch64(0x3a52_ffff_f780_1234, pac_mask),
+            0x0000_ffff_f780_1234
+        );
+        let pac_next = step_frame_pointer_aarch64(&cur, pac_mask, |a| pac_mem.get(&a).copied())
+            .expect("expected PAC-stripped step to caller");
+        assert_eq!(pac_next.pc(), Some(ret1));
 
         // Reject unaligned FP.
         let mut bad_fp = cur;
         bad_fp.regs[Aarch64UnwindRegs::X29] = Some(fp1 + 4);
-        assert!(step_frame_pointer_aarch64(&bad_fp, |a| mem.get(&a).copied()).is_none());
+        assert!(step_frame_pointer_aarch64(&bad_fp, 0, |a| mem.get(&a).copied()).is_none());
 
         // Reject non-canonical / unaligned return PC.
         let mut bad_mem = mem.clone();
         bad_mem.insert(fp1 + 8, ret1 + 2);
-        assert!(step_frame_pointer_aarch64(&cur, |a| bad_mem.get(&a).copied()).is_none());
+        assert!(step_frame_pointer_aarch64(&cur, 0, |a| bad_mem.get(&a).copied()).is_none());
         bad_mem.insert(fp1 + 8, 0xffff_8000_0000_1000);
-        assert!(step_frame_pointer_aarch64(&cur, |a| bad_mem.get(&a).copied()).is_none());
+        assert!(step_frame_pointer_aarch64(&cur, 0, |a| bad_mem.get(&a).copied()).is_none());
 
         // Reject non-monotonic FP cycle.
         let mut cyc_mem = mem;
         cyc_mem.insert(fp1, fp1);
-        assert!(step_frame_pointer_aarch64(&cur, |a| cyc_mem.get(&a).copied()).is_none());
+        assert!(step_frame_pointer_aarch64(&cur, 0, |a| cyc_mem.get(&a).copied()).is_none());
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2890,7 +2915,8 @@ static void sig_handler(int sig) {
 }
 
 __attribute__((noinline))
-static void leaf_pause(int trigger_sig) {
+static int leaf_pause(int trigger_sig) {
+    volatile int after = 0;
     if (trigger_sig) {
         raise(SIGUSR1);
     } else {
@@ -2898,20 +2924,22 @@ static void leaf_pause(int trigger_sig) {
         fflush(stdout);
         pause();
     }
+    after = trigger_sig + 1;
+    return after;
 }
 
 __attribute__((noinline))
-static void middle_fn(int trigger_sig) {
+static int middle_fn(int trigger_sig) {
     volatile int x = trigger_sig + 41;
-    leaf_pause(trigger_sig);
-    (void)x;
+    int r = leaf_pause(trigger_sig);
+    return r + x;
 }
 
 __attribute__((noinline))
-static void outer_fn(int trigger_sig) {
+static int outer_fn(int trigger_sig) {
     volatile int y = trigger_sig + 7;
-    middle_fn(trigger_sig);
-    (void)y;
+    int r = middle_fn(trigger_sig);
+    return r + y;
 }
 
 int main(int argc, char **argv) {
@@ -2926,8 +2954,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
         /* spin briefly after raising inside signal handler via child sleep */
     }
-    outer_fn(mode);
-    return 0;
+    return outer_fn(mode) == 0;
 }
 "#,
         )
@@ -2935,7 +2962,14 @@ int main(int argc, char **argv) {
 
         let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
         let ok = Command::new(&cc)
-            .args(["-g", "-O2", "-fomit-frame-pointer", "-o"])
+            .args([
+                "-g",
+                "-O2",
+                "-fomit-frame-pointer",
+                "-fno-optimize-sibling-calls",
+                "-mbranch-protection=standard",
+                "-o",
+            ])
             .arg(&bin)
             .arg(&src)
             .status()

@@ -850,16 +850,9 @@ impl GdbSession {
             }
             return Err(e);
         }
-        if let Err(e) = self
-            .raw_cmd_timeout(
-                &format!(
-                    "-target-select core {}",
-                    escape_mi_string(&core.to_string_lossy())
-                ),
-                timeout,
-            )
-            .await
-        {
+        let cli_cmd = format!("core-file {}", escape_mi_string(&core.to_string_lossy()));
+        let mi_cmd = format!("-interpreter-exec console {}", escape_mi_string(&cli_cmd));
+        if let Err(e) = self.raw_cmd_timeout(&mi_cmd, timeout).await {
             if matches!(e, GdbError::Timeout { .. }) {
                 self.force_kill().await;
             }
