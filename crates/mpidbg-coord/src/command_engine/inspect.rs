@@ -1244,4 +1244,3 @@ pub async fn provenance_report(sess: &SessionController, target: &RankSet) -> Re
     out.extend(lines);
     Ok(out.join("\n"))
 }
-

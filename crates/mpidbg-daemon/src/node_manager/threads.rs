@@ -333,4 +333,3 @@ pub(super) fn thread_stacks_payload(
     });
     AggregatedPayload::ThreadStacks { threads }
 }
-

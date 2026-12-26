@@ -44,10 +44,20 @@ mod threads;
 
 use attach::attach_discovered_ranks_and_connect;
 use dispatch::{drain_trace_records, is_c_family_location, plant_action_point, take_partial_trace};
-use gdb_pool::{AttachSigcontWatchdog, attach_parallelism, max_gdb_per_node_budget};
-use lifecycle::{is_informational_gdb_log, is_sigint_stop, ptrace_seize_traceexec, resume_after_silent_stop, spawn_orphan_guard, wait_for_exec_and_park_sigstop};
-use memory::{ack_heap_shm_exit, classify_pointer_for_pid, heap_shm_is_finished, hostname_string, maybe_upgrade_sigsegv_to_heap_error, parse_gdb_pointer_addr, read_heap_error_file, read_heap_live_bytes_fast, read_heap_sample, read_node_memory_status, read_proc_rss_bytes};
-use threads::{ThreadFrames, gdb_thread_stacks, has_stop_marker, list_task_ids, on_threads, thread_stacks_payload};
+use gdb_pool::{attach_parallelism, max_gdb_per_node_budget, AttachSigcontWatchdog};
+use lifecycle::{
+    is_informational_gdb_log, is_sigint_stop, ptrace_seize_traceexec, resume_after_silent_stop,
+    spawn_orphan_guard, wait_for_exec_and_park_sigstop,
+};
+use memory::{
+    ack_heap_shm_exit, classify_pointer_for_pid, heap_shm_is_finished, hostname_string,
+    maybe_upgrade_sigsegv_to_heap_error, parse_gdb_pointer_addr, read_heap_error_file,
+    read_heap_live_bytes_fast, read_heap_sample, read_node_memory_status, read_proc_rss_bytes,
+};
+use threads::{
+    gdb_thread_stacks, has_stop_marker, list_task_ids, on_threads, thread_stacks_payload,
+    ThreadFrames,
+};
 
 pub use attach::*;
 pub use dispatch::ArcNodeRankManager;

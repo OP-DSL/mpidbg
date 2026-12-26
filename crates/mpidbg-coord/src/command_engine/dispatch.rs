@@ -1,8 +1,10 @@
 use super::*;
 
 impl CommandEngine {
-
-    pub(super) async fn execute_scoped_inner(&mut self, scoped: ScopedCommand) -> Result<CommandOutcome> {
+    pub(super) async fn execute_scoped_inner(
+        &mut self,
+        scoped: ScopedCommand,
+    ) -> Result<CommandOutcome> {
         // `comm('..')` / `cart[..]` expressions need the ranks' current communicators first.
         let expr_needs_topology = |e: &str| mpidbg_core::PsetRegistry::needs_topology(e);
         let needs = scoped
@@ -1247,4 +1249,3 @@ impl CommandEngine {
         }
     }
 }
-

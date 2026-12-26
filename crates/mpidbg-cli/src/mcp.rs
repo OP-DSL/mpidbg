@@ -631,12 +631,7 @@ fn summarize_deadlock_text(raw: &str) -> Option<String> {
     }
 }
 
-fn build_why_diverged_payload(
-    id: &str,
-    ok: bool,
-    stdout: &str,
-    stderr: &str,
-) -> (Value, bool) {
+fn build_why_diverged_payload(id: &str, ok: bool, stdout: &str, stderr: &str) -> (Value, bool) {
     let parsed = ok
         .then(|| serde_json::from_str::<WhyDivergedReport>(stdout.trim()).ok())
         .flatten();
@@ -1441,9 +1436,10 @@ mod tests {
         let args = vec!["-c".into(), "sleep 30".into()];
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let started = std::time::Instant::now();
-        let handle = tokio::spawn(async move {
-            run_mpidbg_subcommand(&exe, &args, None, 60, cancel_rx).await
-        });
+        let handle =
+            tokio::spawn(
+                async move { run_mpidbg_subcommand(&exe, &args, None, 60, cancel_rx).await },
+            );
         tokio::time::sleep(Duration::from_millis(100)).await;
         cancel_tx.send(true).unwrap();
         let outcome = handle.await.unwrap().unwrap();

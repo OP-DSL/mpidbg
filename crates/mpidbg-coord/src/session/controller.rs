@@ -44,6 +44,7 @@ pub fn merge_partial_sanitizer_reports(
     }
 }
 
+#[derive(Debug, Clone)]
 pub enum SessionEvent {
     RanksStopped {
         ranks: RankSet,
@@ -1906,4 +1907,3 @@ impl SessionController {
         let _ = &self.state.lock().unwrap().preload_libs;
     }
 }
-

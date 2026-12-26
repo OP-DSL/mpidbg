@@ -163,7 +163,10 @@ impl NodeRankManager {
 
     /// Ensures a live `GdbSession` is attached to `rank`, planting any active global breakpoints.
     /// Concurrent callers for the same rank wait for the first attach and share its result.
-    pub(super) async fn ensure_gdb_for_rank(self: &Arc<Self>, rank: u32) -> Result<Arc<GdbSession>> {
+    pub(super) async fn ensure_gdb_for_rank(
+        self: &Arc<Self>,
+        rank: u32,
+    ) -> Result<Arc<GdbSession>> {
         let lock = Arc::clone(self.attach_locks.lock().await.entry(rank).or_default());
         let _attaching = lock.lock().await;
         self.ensure_gdb_for_rank_locked(rank).await
@@ -1118,7 +1121,6 @@ impl NodeRankManager {
 
         Ok(gdb_arc)
     }
-
 }
 
 /// Prewarms mapped files of `pid` before GDB attaches.

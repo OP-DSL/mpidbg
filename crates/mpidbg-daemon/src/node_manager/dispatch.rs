@@ -1457,7 +1457,6 @@ async fn auto_select_user_frame_if_at_system_leaf(g: &GdbSession, pid: u32) -> b
     }
 }
 
-
 const TRACE_START: &str = "@@MPIDBG_TRACE ";
 const TRACE_END: &str = "@@MPIDBG_END@@";
 
@@ -1672,4 +1671,3 @@ async fn plant_on_rank(
         Err(e) => err(e.to_string()),
     }
 }
-

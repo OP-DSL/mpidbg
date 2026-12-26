@@ -333,7 +333,7 @@ pub async fn analyze_why_diverged_structured(
             out.push(format!("  ├─► {site_desc}"));
             branch_json.push(DivergenceBranchJson {
                 ranks: r_str,
-                count: br_ranks.len(),
+                count: br_ranks.len() as u32,
                 caller_line: b.caller_line,
                 func: b.func.clone(),
                 leaf_summary: (!b.leaf_summary.is_empty() && b.leaf_summary != b.func)
@@ -345,7 +345,7 @@ pub async fn analyze_why_diverged_structured(
             file: loc_str.to_string(),
             fullname: dp.fullname.clone(),
             ranks: scoped_range,
-            rank_count: scoped_ranks.len(),
+            rank_count: scoped_ranks.len() as u32,
             is_user_frame: dp.is_user_frame,
             branches: branch_json,
         });
@@ -483,7 +483,11 @@ pub async fn analyze_why_diverged_structured(
         if !leaf_divergent.is_empty() && !reported_vars {
             out.push("  Divergent Variables in Innermost User Frame(s):".into());
             push_divergent_vars(&mut out, &leaf_divergent);
-            collect_var_entries(&mut report.divergent_vars, "innermost_user", &leaf_divergent);
+            collect_var_entries(
+                &mut report.divergent_vars,
+                "innermost_user",
+                &leaf_divergent,
+            );
         } else if out.len() <= 2 && leaf_divergent.is_empty() {
             out.push(
                 "  All local variables in the innermost user frame are identical across ranks."

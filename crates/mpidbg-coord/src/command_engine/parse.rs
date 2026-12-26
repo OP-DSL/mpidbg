@@ -153,7 +153,9 @@ pub enum DebugCommand {
         selector: mpidbg_protocol::FrameSelector,
     },
     /// Automated rank call-stack and variable divergence analysis (`why-diverged [--json]`) (`WI-032`, `WI-100`).
-    WhyDiverged { json: bool },
+    WhyDiverged {
+        json: bool,
+    },
     /// The calls whose results feed the statement the focused ranks are stopped at, with per-rank values (`WI-061`).
     Provenance,
     /// Arm breakpoints on the functions that raise errors (`raise`, `raise <func> [if <cond>]`, `raise off`) (`WI-073`).
@@ -877,4 +879,3 @@ fn split_if_clause(s: &str) -> Option<(&str, &str)> {
     }
     None
 }
-

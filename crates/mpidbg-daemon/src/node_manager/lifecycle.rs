@@ -788,7 +788,11 @@ pub(super) fn wait_for_exec_and_park_sigstop(_pid: u32) -> Result<()> {
 /// If the coordinator disappears (front-end killed, login node lost), never leave the job orphaned:
 /// launch mode kills the ranks it is holding (they were started by mpidbg); attach mode detaches
 /// cleanly so the user's job keeps running. Then the daemon exits.
-pub(super) fn spawn_orphan_guard(agent: &TreeNodeAgent, mgr: Arc<NodeRankManager>, detach_cleanly: bool) {
+pub(super) fn spawn_orphan_guard(
+    agent: &TreeNodeAgent,
+    mgr: Arc<NodeRankManager>,
+    detach_cleanly: bool,
+) {
     let agent = agent.clone();
     tokio::spawn(async move {
         agent.wait_upstream_lost().await;

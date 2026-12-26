@@ -2417,9 +2417,7 @@ mod tests {
 
     #[test]
     fn wi100_digest_uses_structured_divergence_without_scraping_text() {
-        use crate::command_engine::{
-            WhyDivergedReport, WhyDivergedVarBucket, WhyDivergedVarEntry,
-        };
+        use crate::command_engine::{WhyDivergedReport, WhyDivergedVarBucket, WhyDivergedVarEntry};
         let rec = LogbookRecorder::new("offline", vec!["mpirun".into(), "./app".into()]);
         rec.set_outcome(
             "suspected_deadlock",

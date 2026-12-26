@@ -27,7 +27,10 @@ mod controller;
 mod launch_rewrite;
 
 use controller::SessionSharedState;
-use launch_rewrite::{STDERR_TAIL_LINES, abort_launch, discover_ranks_queue_aware, env_duration_secs, local_coord_hostname};
+use launch_rewrite::{
+    abort_launch, discover_ranks_queue_aware, env_duration_secs, local_coord_hostname,
+    STDERR_TAIL_LINES,
+};
 
 pub use attach::*;
 pub use controller::*;

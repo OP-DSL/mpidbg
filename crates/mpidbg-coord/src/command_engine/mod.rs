@@ -24,7 +24,11 @@ mod inspect;
 mod jobs;
 mod parse;
 
-use inspect::{compact_eval_values, format_insert_errors, format_ranks_overview, format_session_banner, format_source_listing, format_source_window_for_file, format_stop_summary, is_address_value, is_mpi_after_init_frame, is_mpi_init_frame, normalize_provenance_value, push_divergent_vars, ranks_in_mpi_after_init, ranks_in_mpi_init, resolve_frame_path, var_is_divergent};
+use inspect::{
+    format_insert_errors, format_ranks_overview, format_session_banner, format_source_listing,
+    format_source_window_for_file, format_stop_summary, is_address_value, push_divergent_vars,
+    ranks_in_mpi_after_init, ranks_in_mpi_init, resolve_frame_path, var_is_divergent,
+};
 
 pub(crate) use divergence::pick_up_to;
 pub use divergence::*;

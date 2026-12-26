@@ -96,8 +96,6 @@ pub async fn query_slurm_job_nodes(job_id: u64) -> Result<Vec<String>> {
     Ok(hosts)
 }
 
-#[derive(Debug, Clone)]
-
 impl SessionController {
     /// Attaches to a live running/hung Slurm job (`mpidbg attach --job <SLURM_JOB_ID>`)
     /// across all allocated compute nodes via `srun --jobid=<id> --overlap --ntasks-per-node=1`
