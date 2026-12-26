@@ -211,14 +211,15 @@ live in CI by `tests/e2e_python_mpi.sh`. Unsupported CPython versions log a one-
 
 **Architectures (`x86_64` and `aarch64`).** On Linux `x86_64`, stack sampling uses the fast out-of-process
 `ptrace`/`.eh_frame` unwinder without spawning GDB per rank. On `aarch64` (e.g. Grace-Hopper / ARM HPC
-nodes) and other non-`x86_64` Linux targets, `mpidbg-daemon` logs a one-time notice (visible with
-`MPIDBG_DAEMON_LOG`) and falls back to GDB backtraces (bounded by `MPIDBG_MAX_GDB_PER_NODE`) where it would
-otherwise use the fast unwinder. A running rank is stopped for the moment GDB needs to attach and read its
+nodes) and other non-`x86_64` Linux targets, stop events (startup hold, crash trap, interrupt, attach, and
+memory-threshold stops) sample top frames natively via `PTRACE_GETREGSET` + the frame-pointer chain on
+Linux `aarch64`, while full multi-frame backtraces fall back to GDB (bounded by `MPIDBG_MAX_GDB_PER_NODE`).
+The daemon emits a one-time notice that reaches CLI output (`note: ...`), the TUI log pane, and `--agent`/HTML
+digests (not only `MPIDBG_DAEMON_LOG`). A running rank is stopped for the moment GDB needs to attach and read its
 stack, then runs on (on `x86_64` too, once the rank has a GDB: after a breakpoint, for example). A rank in the
-middle of a `next`, `step` or `finish` is left alone, and `bt` says so. The test suite has been run by hand on one `aarch64` machine (Ubuntu 24.04 container, Open MPI 4.1,
-4 KB pages, one node, no Slurm or GPU); CI only compiles for it. The stop at startup, the crash trap and an
-interrupt still report no top frame there. Set
-`MPIDBG_FORCE_GDB_STACKS=1` to force the GDB fallback path on `x86_64` for testing.
+middle of a `next`, `step` or `finish` is left alone, and `bt` says so. CI runs unit tests, the Open MPI scenario
+suite, and the core CPU E2E suite on native `ubuntu-24.04-arm` runners (single node, 4 KB pages, no Slurm or GPU).
+Set `MPIDBG_FORCE_GDB_STACKS=1` to force the GDB fallback path on `x86_64` for testing.
 
 **Fortran.** Programs built with `gfortran` and the Cray compiler have been tried; `nvfortran`, `flang` and
 `ifx` binaries should work through GDB (array sections in `print`/`trace`, module variables) but have not

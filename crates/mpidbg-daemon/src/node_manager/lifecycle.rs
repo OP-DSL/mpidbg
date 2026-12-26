@@ -18,6 +18,7 @@ impl NodeRankManager {
             session_id: std::sync::OnceLock::new(),
             mem_threshold: Mutex::new(None),
             mem_threshold_fired: std::sync::atomic::AtomicBool::new(false),
+            fast_unwinder_fallback_notified: std::sync::atomic::AtomicBool::new(false),
             attach_watchdog: Mutex::new(None),
         });
         Self::spawn_unattached_proc_monitor(Arc::clone(&mgr));
@@ -212,10 +213,9 @@ impl NodeRankManager {
                                     mr.paused_sigstop = true;
                                     let cache = mgr.symbol_cache.clone();
                                     // Skip the freeze itself (syscall, crash_guard, MPI_Init wrappers).
-                                    let (_, frames) = strip_crash_guard_frames(sample_local_stack(
+                                    let top_frame = top_frame_past_crash_guard(sample_local_stack(
                                         mr.pid, 16, true, &cache,
                                     ));
-                                    let top_frame = frames.into_iter().next();
                                     events.push((
                                         rank,
                                         AggregatedPayload::Stopped {
@@ -262,10 +262,10 @@ impl NodeRankManager {
                                     });
                                     let cache = mgr.symbol_cache.clone();
                                     let pid = mr.pid;
-                                    let (_, frames) = strip_crash_guard_frames(sample_local_stack(
+                                    let top_frame = top_frame_past_crash_guard(sample_local_stack(
                                         pid, 16, true, &cache,
-                                    ));
-                                    let top_frame = frames.into_iter().next().or_else(|| {
+                                    ))
+                                    .or_else(|| {
                                         fault_pc.and_then(|pc| {
                                             mpidbg_unwind::symbolize_process_pc(pid, pc, &cache)
                                         })
@@ -432,7 +432,7 @@ impl NodeRankManager {
                                                 mr.crash_trapped = true;
                                             }
                                             let top = if !thresh.warn_only
-                                                && fast_unwinder_available()
+                                                && top_frame_sampler_available()
                                             {
                                                 sample_local_stack(pid, 4, true, &mgr.symbol_cache)
                                                     .into_iter()

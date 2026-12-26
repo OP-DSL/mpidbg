@@ -432,6 +432,9 @@ pub async fn run_tui(engine: CommandEngine) -> Result<()> {
                         ));
                         disp.refresh(&mut state, RefreshPlan::LIGHT);
                     }
+                    Ok(SessionEvent::Notice { message, .. }) => {
+                        state.push_console_output(&format!("note: {message}"));
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         disp.refresh(&mut state, RefreshPlan::FULL);
                     }

@@ -111,6 +111,9 @@ The C compiler builds the preload libraries: `$CC` if set, otherwise `gcc`. With
 
 ## aarch64 (experimental)
 
-Releases also have an `aarch64` tarball (`...-aarch64-unknown-linux-gnu-experimental.tar.gz`) and wheel. `mpidbg` has
-been tested by hand in containers on one ARM machine (single node, Open MPI 4.1, GDB 15, 4 KB pages, no Slurm or GPU),
-never on an ARM cluster. The fast stack unwinder is `x86_64` only, so stacks come from GDB and some stops show no top frame. Reports are welcome.
+Releases also have an `aarch64` tarball (`...-aarch64-unknown-linux-gnu-experimental.tar.gz`) and wheel. CI builds and
+runs the unit tests, Open MPI scenario suite, and core CPU E2E suite on native `ubuntu-24.04-arm` runners (single node,
+Open MPI 4.1, 4 KB pages, no Slurm or GPU); `mpidbg` has not yet been tested on an ARM HPC cluster (e.g. Grace-Hopper /
+64 KB pages). Stop events sample top frames natively via `PTRACE_GETREGSET` and the frame-pointer chain; full
+multi-frame backtraces fall back to GDB (with a one-time notice shown in CLI output, TUI logs, and digests). Reports are
+welcome.

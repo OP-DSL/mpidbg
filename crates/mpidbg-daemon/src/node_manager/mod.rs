@@ -156,6 +156,7 @@ fn is_crash_guard_frame(f: &StackFrameWire) -> bool {
     let fn_name = f.func.as_str();
     fn_name.contains("crash_guard")
         || fn_name == "cg_write_crash_file_and_stop"
+        || fn_name == "cg_stop_after_init"
         || fn_name == "__restore_rt"
         || fn_name == "__kernel_rt_sigreturn"
         || fn_name == "<signal handler called>"
@@ -298,6 +299,17 @@ fn strip_crash_guard_frames(frames: Vec<StackFrameWire>) -> (usize, Vec<StackFra
     (0, frames)
 }
 
+/// Returns the first frame *past* any `crash_guard.so` / sigreturn frames, or `None` when a
+/// crash-guard frame was seen with nothing after it (so callers fall back to `fault_pc` instead
+/// of reporting `syscall()`).
+pub(super) fn top_frame_past_crash_guard(frames: Vec<StackFrameWire>) -> Option<StackFrameWire> {
+    if let Some(last_cg_idx) = frames.iter().rposition(is_crash_guard_frame) {
+        frames.into_iter().nth(last_cg_idx + 1)
+    } else {
+        frames.into_iter().next()
+    }
+}
+
 /// Expands any `DW_TAG_inlined_subroutine` user frames omitted by GDB (e.g. older GDB or Cray/CCE
 /// DWARF 5 builds, `WI-071`) using our native DWARF 4/5 `NodeSymbolCache`. Avoids duplicating
 /// inlined frames that GDB already emitted at the same PC.
@@ -381,6 +393,8 @@ pub struct NodeRankManager {
     mem_threshold: Mutex<Option<mpidbg_protocol::MemThresholdWire>>,
     /// Ensures a single threshold crossing does not flood upward events.
     mem_threshold_fired: std::sync::atomic::AtomicBool,
+    /// Ensures the GDB stack-unwinder fallback notice is emitted upward once per daemon.
+    fast_unwinder_fallback_notified: std::sync::atomic::AtomicBool,
     /// Parent-death SIGCONT watchdog for `--attach-*` daemons (`WI-101`).
     attach_watchdog: Mutex<Option<AttachSigcontWatchdog>>,
 }
@@ -399,18 +413,46 @@ fn fast_unwinder_available() -> bool {
     }
 }
 
-fn log_fast_unwinder_fallback_once() {
-    static NOTICE_ONCE: std::sync::Once = std::sync::Once::new();
-    NOTICE_ONCE.call_once(|| {
+/// Returns `true` when native top-frame stop sampling is available on this platform
+/// (Linux `x86_64` via `.eh_frame` and Linux `aarch64` via `PTRACE_GETREGSET` + FP chain).
+fn top_frame_sampler_available() -> bool {
+    cfg!(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))
+}
+
+impl NodeRankManager {
+    pub(super) fn notify_fast_unwinder_fallback_once(&self, ranks: &[u32]) {
+        if self
+            .fast_unwinder_fallback_notified
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let message = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            "MPIDBG_FORCE_GDB_STACKS is set; using GDB backtraces instead of the fast native unwinder"
+                .to_string()
+        } else {
+            format!(
+                "fast native stack unwinder is x86_64-Linux-only (node is {}/{}); using GDB backtraces (top-frame stop sampling remains native)",
+                std::env::consts::ARCH,
+                std::env::consts::OS
+            )
+        };
         tracing::info!(
             arch = std::env::consts::ARCH,
             os = std::env::consts::OS,
-            "Fast ptrace/.eh_frame stack unwinder is x86_64-Linux-only; transparently falling back to GDB backtraces"
+            "{message}"
         );
-    });
+        let rs: RankSet = ranks.iter().copied().collect();
+        if !rs.is_empty() {
+            self.emit_upward(rs, AggregatedPayload::Notice { message });
+        }
+    }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn sample_local_stack(
     pid: u32,
     max_depth: usize,
@@ -421,14 +463,13 @@ fn sample_local_stack(
         .unwrap_or_default()
 }
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn sample_local_stack(
     _pid: u32,
     _max_depth: usize,
     _keep_stopped: bool,
     _cache: &NodeSymbolCache,
 ) -> Vec<StackFrameWire> {
-    log_fast_unwinder_fallback_once();
     Vec::new()
 }
 
@@ -436,6 +477,35 @@ fn sample_local_stack(
 mod trace_parse_tests {
     use super::*;
     use crate::node_manager::dispatch::is_c_family_location;
+
+    #[test]
+    fn top_frame_past_crash_guard_handles_init_hold_and_incomplete_crash_walk() {
+        let mk = |level: u32, func: &str, file: Option<&str>| StackFrameWire {
+            level,
+            addr: 0x1000 + level as u64,
+            func: func.into(),
+            file: file.map(String::from),
+            fullname: None,
+            line: Some(10 + level),
+        };
+        // Crash walk ending at sigreturn leaves no user frame -> None so fault_pc fallback runs.
+        let crash_only = vec![
+            mk(0, "syscall", None),
+            mk(1, "cg_write_crash_file_and_stop", None),
+            mk(2, "__kernel_rt_sigreturn", None),
+        ];
+        assert_eq!(top_frame_past_crash_guard(crash_only), None);
+
+        // Startup-hold walk past cg_stop_after_init and MPI_Init in crash_guard.c -> main.
+        let init_hold = vec![
+            mk(0, "syscall", None),
+            mk(1, "cg_stop_after_init", None),
+            mk(2, "MPI_Init", Some("crash_guard.c")),
+            mk(3, "main", Some("app.c")),
+        ];
+        let tf = top_frame_past_crash_guard(init_hold).expect("expected user frame");
+        assert_eq!(tf.func, "main");
+    }
 
     #[test]
     fn drains_split_and_multiple_trace_records() {
@@ -560,6 +630,7 @@ mod trace_parse_tests {
             session_id: std::sync::OnceLock::new(),
             mem_threshold: Mutex::new(None),
             mem_threshold_fired: std::sync::atomic::AtomicBool::new(false),
+            fast_unwinder_fallback_notified: std::sync::atomic::AtomicBool::new(false),
             attach_watchdog: Mutex::new(None),
         });
 

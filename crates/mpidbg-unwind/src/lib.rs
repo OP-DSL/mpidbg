@@ -6,11 +6,14 @@ pub mod dwarf_types;
 pub mod functions;
 pub mod globals;
 pub mod maps;
+pub mod ptrace_aarch64;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod ptrace_linux;
 
 pub use cache::{CachedElfModule, NodeSymbolCache, X86_64UnwindRegs};
 pub use maps::{MemoryRegion, ProcMaps};
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub use ptrace_aarch64::{sample_process_stack, sample_process_stack_opts};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use ptrace_linux::{sample_process_stack, sample_process_stack_opts, sample_ranks_parallel};
 
