@@ -253,15 +253,22 @@ pub fn parse_debug_offsets(bytes: &[u8]) -> Option<PyLayout> {
     }
 }
 
-fn log_unsupported_python_once(major: u8, minor: u8, detail: &str) {
+fn log_unsupported_python_once(major: u8, minor: u8, detail: &str) -> Option<String> {
     static WARN_ONCE: Once = Once::new();
+    let mut emitted = None;
     WARN_ONCE.call_once(|| {
+        let msg = format!(
+            "CPython {major}.{minor} frame stitching skipped on {arch} ({detail}); showing native frames only (supported: CPython 3.12 on x86_64, CPython 3.13/3.14 via _PyRuntime.debug_offsets)",
+            arch = std::env::consts::ARCH
+        );
         tracing::warn!(
             python = %format!("{major}.{minor}"),
             arch = std::env::consts::ARCH,
-            "CPython frame stitching skipped ({detail}); showing native frames only (supported: CPython 3.12 on x86_64, CPython 3.13/3.14 via _PyRuntime.debug_offsets)"
+            "{msg}"
         );
+        emitted = Some(msg);
     });
+    emitted
 }
 
 /// `func` without the suffix an optimizer gives to split-off parts of a function (`.cold`, `.warm`, `.part.0`):
@@ -456,33 +463,49 @@ pub fn line_for_instr(firstline: i32, table: &[u8], instr: usize) -> u32 {
 
 /// Resolves the active `PyLayout` for `ver` (`Py_Version`) and `_PyRuntime` address `rt`.
 pub fn resolve_layout<M: ReadMem>(mem: &M, ver: u32, rt: u64) -> Option<PyLayout> {
+    resolve_layout_with_notice(mem, ver, rt).0
+}
+
+/// Like [`resolve_layout`], returning a one-time user-facing notice when CPython stitching is
+/// skipped for an unsupported interpreter or architecture.
+pub fn resolve_layout_with_notice<M: ReadMem>(
+    mem: &M,
+    ver: u32,
+    rt: u64,
+) -> (Option<PyLayout>, Option<String>) {
     let major = ((ver >> 24) & 0xff) as u8;
     let minor = ((ver >> 16) & 0xff) as u8;
     if major == 3 && minor >= 13 {
         let raw = mem.bytes(rt, DEBUG_OFFSETS_READ_LEN);
         if let Some(layout) = raw.as_deref().and_then(parse_debug_offsets) {
-            return Some(layout);
+            return (Some(layout), None);
         }
-        log_unsupported_python_once(
-            major,
-            minor,
-            "missing or unrecognized _PyRuntime.debug_offsets cookie/version",
+        return (
+            None,
+            log_unsupported_python_once(
+                major,
+                minor,
+                "missing or unrecognized _PyRuntime.debug_offsets cookie/version",
+            ),
         );
-        return None;
     }
     if major == 3 && minor == 12 {
         if cfg!(target_arch = "x86_64") {
-            return Some(PyLayout::cpython_312_x86_64());
+            return (Some(PyLayout::cpython_312_x86_64()), None);
         }
-        log_unsupported_python_once(
-            major,
-            minor,
-            "CPython 3.12 hardcoded offsets are x86_64-only; upgrade to CPython 3.13+ for dynamic debug_offsets on this architecture",
+        return (
+            None,
+            log_unsupported_python_once(
+                major,
+                minor,
+                "CPython 3.12 hardcoded offsets are x86_64-only; upgrade to CPython 3.13+ for dynamic debug_offsets on this architecture",
+            ),
         );
-        return None;
     }
-    log_unsupported_python_once(major, minor, "unsupported CPython version");
-    None
+    (
+        None,
+        log_unsupported_python_once(major, minor, "unsupported CPython version"),
+    )
 }
 
 /// Walks the Python frame chain for `tid` given `_PyRuntime` address `rt` and resolved `layout`.
@@ -586,28 +609,43 @@ pub fn walk_python_frames<M: ReadMem>(
     Some(groups)
 }
 
-fn read_python(pid: u32, tid: u32) -> Option<PyGroups> {
-    let maps = ProcMaps::from_pid(pid).ok()?;
+fn read_python(pid: u32, tid: u32) -> (Option<PyGroups>, Option<String>) {
+    let Ok(maps) = ProcMaps::from_pid(pid) else {
+        return (None, None);
+    };
     let modules = mapped_modules(&maps);
-    let mem = ProcMem(File::open(format!("/proc/{pid}/mem")).ok()?);
-    let (ver_addr, _) = resolve_symbol(&maps, &modules, "Py_Version")?;
-    let ver = mem.u32(ver_addr)?;
-    let (rt, _) = resolve_symbol(&maps, &modules, "_PyRuntime")?;
-    let layout = resolve_layout(&mem, ver, rt)?;
-    walk_python_frames(&mem, rt, tid, &layout)
+    let Ok(file) = File::open(format!("/proc/{pid}/mem")) else {
+        return (None, None);
+    };
+    let mem = ProcMem(file);
+    let Some((ver_addr, _)) = resolve_symbol(&maps, &modules, "Py_Version") else {
+        return (None, None);
+    };
+    let Some(ver) = mem.u32(ver_addr) else {
+        return (None, None);
+    };
+    let Some((rt, _)) = resolve_symbol(&maps, &modules, "_PyRuntime") else {
+        return (None, None);
+    };
+    let (layout, notice) = resolve_layout_with_notice(&mem, ver, rt);
+    let Some(layout) = layout else {
+        return (None, notice);
+    };
+    (walk_python_frames(&mem, rt, tid, &layout), None)
 }
 
 /// Replaces each interpreter entry (see `is_eval_frame`) of one thread's native `frames` (innermost
 /// first) with the matching Python frames, and hides CPython plumbing between them.
-/// No-op unless the thread runs a supported CPython.
-pub fn stitch(pid: u32, tid: u32, frames: &mut Vec<StackFrameWire>) {
+/// Returns a one-time notice when CPython stitching is skipped for an unsupported interpreter.
+pub fn stitch(pid: u32, tid: u32, frames: &mut Vec<StackFrameWire>) -> Option<String> {
     if !frames.iter().any(|f| is_eval_frame(&f.func)) {
-        return;
+        return None;
     }
-    let Some(groups) = read_python(pid, tid) else {
-        return;
-    };
-    apply_groups(frames, groups);
+    let (groups, notice) = read_python(pid, tid);
+    if let Some(groups) = groups {
+        apply_groups(frames, groups);
+    }
+    notice
 }
 
 pub fn apply_groups(frames: &mut Vec<StackFrameWire>, groups: PyGroups) {

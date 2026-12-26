@@ -913,7 +913,7 @@ impl CommandEngine {
                     }
                     // Start-up still in MPI_Init: the ranks were resumed; wait again.
                 }
-                let mut text = format_stop_summary(&sess, &target);
+                let mut text = self.format_stop_with_displays(&sess, &target).await;
                 for (id, ranks) in sess.check_barriers() {
                     text.push_str(&format!(
                         "\nBarrierpoint #{id} complete: {} arrived and are held together",
@@ -985,7 +985,9 @@ impl CommandEngine {
                     .wait_step_partial(&target, self.exec_wait_timeout, Duration::from_secs(2))
                     .await?;
                 let running = sess.with_psets(|ps| ps.running().intersection(&target));
-                let mut text = format_stop_summary(&sess, &(&target - &running));
+                let mut text = self
+                    .format_stop_with_displays(&sess, &(&target - &running))
+                    .await;
                 if partial {
                     text.push_str(&format!(
                         "\n{} still running: likely waiting in an MPI call for the other ranks to catch up. \
@@ -1020,7 +1022,9 @@ impl CommandEngine {
                 }
                 sess.wait_until_target_stopped_or_exited(&target, self.exec_wait_timeout)
                     .await?;
-                Ok(CommandOutcome::Output(format_stop_summary(&sess, &target)))
+                Ok(CommandOutcome::Output(
+                    self.format_stop_with_displays(&sess, &target).await,
+                ))
             }
             DebugCommand::Wait { timeout_secs } => {
                 let sess = self.require_session()?.clone();
@@ -1030,7 +1034,9 @@ impl CommandEngine {
                     Duration::from_secs(timeout_secs),
                 )
                 .await?;
-                Ok(CommandOutcome::Output(format_stop_summary(&sess, &target)))
+                Ok(CommandOutcome::Output(
+                    self.format_stop_with_displays(&sess, &target).await,
+                ))
             }
             DebugCommand::StackTree { max_depth } => {
                 let sess = self.require_session()?.clone();
@@ -1046,11 +1052,126 @@ impl CommandEngine {
                 self.last_stack_tree = Some(tree);
                 Ok(CommandOutcome::Output(rendered))
             }
-            DebugCommand::Print { expr } => {
+            DebugCommand::Print { expr, format } => {
                 let sess = self.require_session()?.clone();
                 let target = self.resolve_target(&sess, scoped.scope_pset.as_deref())?;
                 let buckets = sess.evaluate_expr(&target, &expr).await;
-                Ok(CommandOutcome::Output(format_eval_buckets(&expr, buckets)))
+                Ok(CommandOutcome::Output(format_eval_buckets_with_fmt(
+                    &expr, buckets, format,
+                )))
+            }
+            DebugCommand::Assign { lhs, rhs } => {
+                let sess = self.require_session()?.clone();
+                let target = self.resolve_target(&sess, scoped.scope_pset.as_deref())?;
+                let encoded = format!("__mpidbg_assign__ {lhs}\x1f{rhs}");
+                let buckets = sess.evaluate_expr(&target, &encoded).await;
+                Ok(CommandOutcome::Output(format_eval_buckets(&lhs, buckets)))
+            }
+            DebugCommand::Display { expr } => match expr {
+                None => {
+                    if self.displays.is_empty() {
+                        Ok(CommandOutcome::Output("(no display expressions)".into()))
+                    } else {
+                        let lines: Vec<String> = self
+                            .displays
+                            .iter()
+                            .map(|(id, e)| format!("#{id}: {e}"))
+                            .collect();
+                        Ok(CommandOutcome::Output(lines.join("\n")))
+                    }
+                }
+                Some(e) => {
+                    let id = self.next_display_id;
+                    self.next_display_id += 1;
+                    self.displays.push((id, e.clone()));
+                    let mut out = format!("display #{id}: {e}");
+                    if let Some(sess) = self.session.clone() {
+                        if let Ok(target) = self.resolve_target(&sess, scoped.scope_pset.as_deref())
+                        {
+                            let stopped = sess.with_psets(|ps| ps.stopped().intersection(&target));
+                            if !stopped.is_empty() {
+                                let buckets = sess.evaluate_expr(&stopped, &e).await;
+                                out.push('\n');
+                                out.push_str(&format_eval_buckets(&e, buckets));
+                            }
+                        }
+                    }
+                    Ok(CommandOutcome::Output(out))
+                }
+            },
+            DebugCommand::Undisplay { target } => {
+                if target.eq_ignore_ascii_case("all") {
+                    let n = self.displays.len();
+                    self.displays.clear();
+                    return Ok(CommandOutcome::Output(format!(
+                        "Removed {n} display expression(s)."
+                    )));
+                }
+                let id: u32 = target
+                    .trim_start_matches('#')
+                    .parse()
+                    .with_context(|| format!("Usage: undisplay <id|all> (got `{target}`)"))?;
+                let before = self.displays.len();
+                self.displays.retain(|(d, _)| *d != id);
+                if self.displays.len() == before {
+                    bail!("No display expression #{id}");
+                }
+                Ok(CommandOutcome::Output(format!(
+                    "Removed display expression #{id}."
+                )))
+            }
+            DebugCommand::Until { location } => {
+                let sess = self.require_session()?.clone();
+                let target = self.resolve_target(&sess, scoped.scope_pset.as_deref())?;
+                let (id, buckets) = sess.insert_breakpoint(&target, &location, None, true).await;
+                let any_ok = buckets
+                    .iter()
+                    .any(|(_, p)| matches!(p, AggregatedPayload::BreakInserted { .. }));
+                if !any_ok {
+                    let msg = buckets
+                        .into_iter()
+                        .filter_map(|(rs, p)| match p {
+                            AggregatedPayload::Error { message } => {
+                                Some(format!("{}: {message}", format_rank_ranges(&rs)))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    bail!("until `{location}` failed:\n{msg}");
+                }
+                sess.continue_ranks(&target).await;
+                let wait_res = sess
+                    .wait_until_target_stopped_or_exited(&target, self.exec_wait_timeout)
+                    .await;
+                if let Err(e) = wait_res {
+                    let running = sess.with_psets(|ps| ps.running().intersection(&target));
+                    if running.is_empty() {
+                        return Err(e);
+                    }
+                    return Ok(CommandOutcome::Output(format!(
+                        "{} still running after {}s (temporary breakpoint #{id} at `{location}`)",
+                        format_rank_ranges(&running),
+                        self.exec_wait_timeout.as_secs()
+                    )));
+                }
+                Ok(CommandOutcome::Output(
+                    self.format_stop_with_displays(&sess, &target).await,
+                ))
+            }
+            DebugCommand::Examine {
+                count,
+                format,
+                unit,
+                expr,
+            } => {
+                let sess = self.require_session()?.clone();
+                let target = self.resolve_target(&sess, scoped.scope_pset.as_deref())?;
+                let total_bytes = (count as usize * unit.byte_size()) as u64;
+                let buckets = sess.read_arrays(&target, &expr, total_bytes).await;
+                Ok(CommandOutcome::Output(format_examined_buckets(
+                    &expr, count, format, unit, buckets,
+                )))
             }
             DebugCommand::Stats { ref expr } | DebugCommand::Outliers { ref expr } => {
                 let define_outliers = matches!(scoped.cmd, DebugCommand::Outliers { .. });
@@ -1233,6 +1354,29 @@ impl CommandEngine {
             );
         }
         Some(text)
+    }
+
+    pub(super) async fn format_stop_with_displays(
+        &self,
+        sess: &SessionController,
+        target: &RankSet,
+    ) -> String {
+        let mut text = format_stop_summary(sess, target);
+        if self.displays.is_empty() {
+            return text;
+        }
+        let stopped = sess.with_psets(|ps| ps.stopped().intersection(target));
+        if stopped.is_empty() {
+            return text;
+        }
+        for (id, expr) in &self.displays {
+            let buckets = sess.evaluate_expr(&stopped, expr).await;
+            text.push_str(&format!(
+                "\ndisplay #{id} ({expr}):\n{}",
+                format_eval_buckets(expr, buckets)
+            ));
+        }
+        text
     }
 
     pub(super) fn require_session(&self) -> Result<&Arc<SessionController>> {

@@ -37,15 +37,25 @@ pub enum Action {
     Compare,
     /// Locals pane: cross-rank statistics report in the console.
     Stats,
+    /// Source pane: run to the cursor line (`until <file>:<line>`).
+    RunToCursor,
+    /// Locals pane: classify the selected pointer (`ptrinfo <var>`).
+    PtrInfo,
+    /// Locals pane: add a write watchpoint on the selected variable (`watch <var>`).
+    Watch,
+    /// Open the Memory / Heap overlay (`heap`, `heap sites`, `heap gpu`).
+    HeapView,
 }
 
-pub const ALL_ACTIONS: [Action; 13] = [
+pub const ALL_ACTIONS: [Action; 17] = [
     Action::Continue,
     Action::Interrupt,
     Action::Next,
     Action::Step,
     Action::Finish,
+    Action::RunToCursor,
     Action::MsgQueues,
+    Action::HeapView,
     Action::PaneNext,
     Action::PanePrev,
     Action::Command,
@@ -53,6 +63,8 @@ pub const ALL_ACTIONS: [Action; 13] = [
     Action::Outliers,
     Action::Compare,
     Action::Stats,
+    Action::PtrInfo,
+    Action::Watch,
 ];
 
 impl Action {
@@ -71,6 +83,10 @@ impl Action {
             Action::Outliers => "outliers",
             Action::Compare => "compare",
             Action::Stats => "stats",
+            Action::RunToCursor => "run-to-cursor",
+            Action::PtrInfo => "ptrinfo",
+            Action::Watch => "watch",
+            Action::HeapView => "heap",
         }
     }
 
@@ -97,6 +113,10 @@ impl Action {
             Action::Outliers => "Outliers",
             Action::Compare => "Compare",
             Action::Stats => "Stats",
+            Action::RunToCursor => "Until",
+            Action::PtrInfo => "PtrInfo",
+            Action::Watch => "Watch",
+            Action::HeapView => "Heap",
         }
     }
 }
@@ -216,7 +236,9 @@ impl Default for KeyMap {
             (Action::Next, &["n", "F10"]),
             (Action::Step, &["s", "F11"]),
             (Action::Finish, &["f", "shift-F11"]),
+            (Action::RunToCursor, &["r", "F4"]),
             (Action::MsgQueues, &["m", "F8"]),
+            (Action::HeapView, &["H", "F9"]),
             (Action::PaneNext, &["tab"]),
             (Action::PanePrev, &["backtab"]),
             (Action::Command, &[":"]),
@@ -224,6 +246,8 @@ impl Default for KeyMap {
             (Action::Outliers, &["o"]),
             (Action::Compare, &["v"]),
             (Action::Stats, &["S"]),
+            (Action::PtrInfo, &["P"]),
+            (Action::Watch, &["w"]),
         ] {
             for k in keys {
                 km.bind(parse_key(k).expect("default key"), action);

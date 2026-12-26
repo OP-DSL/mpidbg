@@ -80,6 +80,7 @@ pub fn refresh_plan_for(line: &str) -> RefreshPlan {
         | DebugCommand::Next
         | DebugCommand::Step
         | DebugCommand::Finish
+        | DebugCommand::Until { .. }
         | DebugCommand::Wait { .. }
         | DebugCommand::Detach
         | DebugCommand::Kill => RefreshPlan::FULL,
@@ -90,18 +91,24 @@ pub fn refresh_plan_for(line: &str) -> RefreshPlan {
             locals: true,
             jump_to_stop: true,
             msgq: false,
+            heap_overlay: false,
         },
         DebugCommand::StackTree { .. } => RefreshPlan {
             stack_tree: true,
             locals: false,
             jump_to_stop: false,
             msgq: false,
+            heap_overlay: false,
         },
-        DebugCommand::Locals => RefreshPlan {
+        DebugCommand::Locals
+        | DebugCommand::Assign { .. }
+        | DebugCommand::Display { .. }
+        | DebugCommand::Undisplay { .. } => RefreshPlan {
             stack_tree: false,
             locals: true,
             jump_to_stop: false,
             msgq: false,
+            heap_overlay: false,
         },
         _ => RefreshPlan::LIGHT,
     }
@@ -345,12 +352,16 @@ pub async fn run_tui(engine: CommandEngine) -> Result<()> {
                         disp.exec(
                             &mut state,
                             format!("focus {expr}"),
-                            Some(RefreshPlan { stack_tree: false, locals: true, jump_to_stop: false, msgq: false }),
+                            Some(RefreshPlan { stack_tree: false, locals: true, jump_to_stop: false, msgq: false, heap_overlay: false }),
                         );
                     }
                     UiAction::ShowMessageQueues => {
                         state.push_console_output("F8: collecting MPI message queues + wait-for graph...");
                         disp.refresh(&mut state, RefreshPlan::MSGQ);
+                    }
+                    UiAction::ShowHeapView => {
+                        state.push_console_output("H/F9: collecting heap/site/GPU memory summary...");
+                        disp.refresh(&mut state, RefreshPlan::HEAP_OVERLAY);
                     }
                     UiAction::ToggleBreakpoint { file, line } => {
                         let cmd = state.breakpoint_toggle_command(&file, line);

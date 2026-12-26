@@ -421,10 +421,11 @@ async fn execute_on_node(
                 .map(|(r, message)| (RankSet::singleton(r), AggregatedPayload::Error { message }))
                 .collect();
             for (r, pid, per_thread) in sampled_running {
-                out.push((
-                    RankSet::singleton(r),
-                    thread_stacks_payload(pid, per_thread, threads),
-                ));
+                let (payload, notice) = thread_stacks_payload(pid, per_thread, threads);
+                if let Some(message) = notice {
+                    mgr.emit_upward(RankSet::singleton(r), AggregatedPayload::Notice { message });
+                }
+                out.push((RankSet::singleton(r), payload));
             }
             if !fast_targets.is_empty() {
                 let cache = mgr.symbol_cache.clone();
@@ -458,20 +459,30 @@ async fn execute_on_node(
                 .await
                 {
                     for (r, pid, per_thread) in sampled {
-                        out.push((
-                            RankSet::singleton(r),
-                            thread_stacks_payload(pid, per_thread, threads),
-                        ));
+                        let (payload, notice) = thread_stacks_payload(pid, per_thread, threads);
+                        if let Some(message) = notice {
+                            mgr.emit_upward(
+                                RankSet::singleton(r),
+                                AggregatedPayload::Notice { message },
+                            );
+                        }
+                        out.push((RankSet::singleton(r), payload));
                     }
                 }
             }
 
             for (r, g, pid) in gdb_targets {
                 match gdb_thread_stacks(&g, pid, max_depth, threads, &mgr.symbol_cache).await {
-                    Ok(per_thread) => out.push((
-                        RankSet::singleton(r),
-                        thread_stacks_payload(pid, per_thread, threads),
-                    )),
+                    Ok(per_thread) => {
+                        let (payload, notice) = thread_stacks_payload(pid, per_thread, threads);
+                        if let Some(message) = notice {
+                            mgr.emit_upward(
+                                RankSet::singleton(r),
+                                AggregatedPayload::Notice { message },
+                            );
+                        }
+                        out.push((RankSet::singleton(r), payload));
+                    }
                     Err(e) => out.push((
                         RankSet::singleton(r),
                         AggregatedPayload::Error {
@@ -572,11 +583,22 @@ async fn execute_on_node(
                 let pid = mgr.ranks.lock().await.get(&r).map(|m| m.pid).unwrap_or(0);
                 match mgr.ensure_gdb_for_rank(r).await {
                     Ok(g) => {
-                        let mut eval_res = g.evaluate_expression_compat(&expr).await;
+                        let assign_pair = expr
+                            .strip_prefix("__mpidbg_assign__ ")
+                            .and_then(|rest| rest.split_once('\x1f'));
+                        let mut eval_res = if let Some((lhs, rhs)) = assign_pair {
+                            g.assign_variable(lhs, rhs).await
+                        } else {
+                            g.evaluate_expression_compat(&expr).await
+                        };
                         if eval_res.is_err()
                             && auto_select_user_frame_if_at_system_leaf(&g, pid).await
                         {
-                            eval_res = g.evaluate_expression_compat(&expr).await;
+                            eval_res = if let Some((lhs, rhs)) = assign_pair {
+                                g.assign_variable(lhs, rhs).await
+                            } else {
+                                g.evaluate_expression_compat(&expr).await
+                            };
                         }
                         match eval_res {
                             Ok(value) => out.push((

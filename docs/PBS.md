@@ -54,7 +54,6 @@ was used.
 
 ## Known gaps and ideas
 
-- `--offline` reports and the job banner do not yet record the PBS job id (Slurm's job info is recorded).
 - Slurm-specific environment variables are consulted first for rank discovery in `run`; PBS ranks are found through the
   MPI library's variables, which every supported MPI sets.
 - A two-node OpenPBS setup in CI (two containers or hosts) would cover `pbsdsh`/`ssh` to other nodes.

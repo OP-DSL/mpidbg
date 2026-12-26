@@ -83,6 +83,6 @@ chk "\[OpenMP workers\]" "bt on .omp shows OpenMP workers"
 chk "omp_work" "bt on .omp shows worker frames"
 sed -n '/^+ @\[0-1\].omp bt/,/^+ @\[0\].t99/p' "${W}/thr.out" | grep -q "omp_marker" && { echo "FAIL: .omp bt must not show the main thread"; exit 1; }
 chk "no \`\.t99\` thread" "missing thread reports an error"
-chk "thread qualifier .* applies to print, locals and bt only" "qualifier rejected for other commands"
+chk "thread qualifier .* applies to print, assign, locals and bt only" "qualifier rejected for other commands"
 echo "  ok: .main/.t1/.omp scopes evaluate on the selected threads and restore GDB's selection"
 echo "=== WI-016/WI-027 E2E Hybrid OpenMP PASSED ==="

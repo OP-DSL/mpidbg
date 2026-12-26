@@ -137,7 +137,11 @@ provenance                # the program's own calls whose results feed the stopp
 raise [off | <func> [if <cond>]]  # stop at the first raise of an error handler (PetscError, LAMMPS Error::one/all, or <func>): the failing frame stays on the stack
 frame [N|user|<func>]     # show or select stack frame (#N, innermost user frame, or function name)
 up [N] | down [N]         # move N frames toward main (up) or toward leaf frame #0 (down)
-print x                   # [0-6]: x = 10    [7]: x = 99   (auto-selects user frame if stopped in libc/MPI)
+print [/<x|X|d|u|o|t|c>] x # [0-6]: x = 10    [7]: x = 99   (optional format, e.g. `p/x mask`)
+assign var = val          # mutate a variable across scoped ranks (alias: `set-var`)
+display [expr]            # pin an expression to auto-evaluate on every stop (`undisplay <id|all>`)
+until file:line           # run to location via a temporary breakpoint
+x[/N[f][u]] addr          # raw memory viewer (`examine`; formats: x d u f c t; units: b h w g)
 locals                    # locals of the current frame    (auto-selects user frame if stopped in libc/MPI)
 stats x                   # min/max/mean/sd, NaN/Inf ranks, sparkline
 outliers x                # like stats, then defines and focuses $outliers (NaN/Inf or >3 sigma)
@@ -158,12 +162,15 @@ The TUI starts the program at the beginning of `main` (C/C++) or the Fortran `pr
 |---|---|
 | `F5` / `F6` | continue / pause |
 | `F10` / `F11` / `Shift-F11` | next / step / finish |
+| `r` / `F4` | run to cursor line (`until <file>:<line>`) |
 | `F8` | message queues and deadlock analysis (`r` refreshes, `Esc` closes) |
+| `H` / `F9` | memory / heap, allocation sites, and GPU memory overlay (`r` refreshes, `Esc` closes) |
 | `Tab` | cycle panes |
 | `Enter` | in the stack tree: focus the ranks of that node; in source: toggle breakpoint |
 | `Space` | collapse/expand a stack-tree node (state survives refreshes) |
 | `o` | on a variable: run `outliers` |
 | `v` | on a variable: **Cross-Process Comparison** (histogram + per-rank table; `Tab` switches view, `s` sorts, `Enter` focuses the selected ranks, `Esc` closes) |
+| `P` / `w` | on a variable in Locals: classify pointer (`ptrinfo`) / add write watchpoint (`watch`) |
 | `:` | command line: every command from this guide works, including scopes |
 | `q` | quit |
 
@@ -345,7 +352,7 @@ sanitizers            # ASan/UBSan and CUDA compute-sanitizer findings de-duplic
   - **Live attach:** `mpidbg attach --job <ID> --heap` (or interactive `heap enable`) dynamically injects `libmpidbg_heap_tracker.so` via GDB inferior call + ELF PLT/GOT hot-patching; allocations predating attach are safely ignored on `free()` and flagged as untracked in reports. Because libc is not rewired wholesale, only its `free` and `realloc` entries are redirected, so that libc routines that grow or release an application block (`getline`, `getdelim`, `reallocarray`, `argz_add`) work with the fenced blocks of a check spec; libraries loaded after attach are not patched.
   - **Static / no-preload builds:** Link with `$(mpidbg heap-link-flags)` (embeds `libmpidbg_heap_tracker_static.a` using GNU ld `--wrap=malloc,...`), then run with `run --heap` (preload is automatically skipped); `--heap-check` works the same way, with libc's `free`/`realloc` redirected as for live attach.
 - **GPU memory debugging (`--heap`, `heap gpu`, `--gpu-memcheck[=TOOL]`):**
-  - Under `--heap`, CUDA (`cudaMalloc*`, `cudaMallocManaged`, `cudaMallocHost`, `cudaHostAlloc`, `cudaFree*`; compile with `nvcc -cudart shared`, verified on NVIDIA V100 / CUDA 12.3) and HIP (`hipMalloc*`, `hipHostMalloc`, `hipFree`, `hipHostFree`, `hipFreeHost`; verified on AMD MI250X / ROCm 6.3.4) allocations are tracked per device and by host call site with zero compile-time GPU dependency, and `ptrinfo <dev_ptr>` classifies GPU pointers with host allocation stacks. Stream-ordered and driver-API allocators (`cudaMallocAsync`/`cudaFreeAsync`, `cuMemAlloc`/`cuMemFree`) are not tracked.
+  - Under `--heap`, CUDA (`cudaMalloc*`, `cudaMallocAsync`, `cudaMallocManaged`, `cudaMallocHost`, `cudaHostAlloc`, `cudaFree*`, `cudaFreeAsync`, and driver API `cuMemAlloc`/`cuMemAlloc_v2`/`cuMemFree`/`cuMemFree_v2`; compile with `nvcc -cudart shared`, verified on NVIDIA V100 / CUDA 12.3) and HIP (`hipMalloc*`, `hipMallocAsync`, `hipHostMalloc`, `hipFree`, `hipFreeAsync`, `hipHostFree`, `hipFreeHost`; verified on AMD MI250X / ROCm 6.3.4) allocations are tracked per device and by host call site with zero compile-time GPU dependency, and `ptrinfo <dev_ptr>` classifies GPU pointers with host allocation stacks.
   - Launch with `run --gpu-memcheck` (default `memcheck`, or `--gpu-memcheck=racecheck|initcheck|synccheck`) to wrap ranks under NVIDIA `compute-sanitizer` (CUDA 12+) and aggregate identical kernel out-of-bounds/race/init findings across ranks in the digest. The crash guard stays active under `--gpu-memcheck`; `--heap`/`--heap-check` is disabled (with a startup notice) because `compute-sanitizer` wraps the target process directly.
 - **Offline exit leak report (`--offline` / `--agent` with `run --heap`):**
   - On completed jobs, produces a size-bounded **Memory Leak Report at Exit** grouped by rank, allocation location, and call path (plus GPU leaks when present), and exports RFC-4180 CSV (`<base>.leaks.csv` or `--leak-report-csv <FILE>`). Control limits with `--leak-report-top-ranks`, `--leak-report-top-locations`, and `--leak-report-top-call-paths`.

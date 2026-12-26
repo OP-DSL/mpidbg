@@ -204,8 +204,8 @@ pub fn parse_mi_line(raw_line: &str) -> Result<MiRecord, MiParseError> {
 }
 
 fn is_gdb_prompt(s: &str) -> bool {
-    // Matches `(gdb)`, `(cuda-gdb)`, `(rocgdb)`
-    s.starts_with('(') && s.ends_with("gdb)") && s.len() <= 16
+    // Matches `(gdb)`, `(cuda-gdb)`, `(rocgdb)`, `(gdb-oneapi)`
+    (s.starts_with('(') && s.ends_with("gdb)") && s.len() <= 16) || s == "(gdb-oneapi)"
 }
 
 struct Cursor<'a> {
@@ -547,6 +547,7 @@ mod tests {
         assert_eq!(parse_mi_line("(gdb) ").unwrap(), MiRecord::Prompt);
         assert_eq!(parse_mi_line("(cuda-gdb)").unwrap(), MiRecord::Prompt);
         assert_eq!(parse_mi_line("(rocgdb) \r").unwrap(), MiRecord::Prompt);
+        assert_eq!(parse_mi_line("(gdb-oneapi)").unwrap(), MiRecord::Prompt);
     }
 
     #[test]

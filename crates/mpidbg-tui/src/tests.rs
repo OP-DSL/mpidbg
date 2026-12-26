@@ -118,6 +118,7 @@ fn synthetic_snapshot(world: u32) -> SessionSnapshot {
         prompt: "dbg($all)> ".into(),
         heap: None,
         msgq: None,
+        heap_overlay: None,
         gpu: Vec::new(),
     }
 }
@@ -911,4 +912,52 @@ fn gdb_letter_keys_drive_execution_and_follow_custom_bindings() {
         text.contains("[j] Next") && text.contains("[^s] Step"),
         "{text}"
     );
+}
+
+#[test]
+fn run_to_cursor_ptrinfo_watch_and_heap_overlay() {
+    let mut st = loaded_state(4);
+    st.jump_to_source("/src/solver.c", 12);
+    assert_eq!(
+        st.handle_key_event(key(KeyCode::Char('r'))),
+        UiAction::ExecuteCommand("until solver.c:12".into())
+    );
+    assert_eq!(
+        st.handle_key_event(key(KeyCode::F(4))),
+        UiAction::ExecuteCommand("until solver.c:12".into())
+    );
+
+    // Locals shortcuts: P -> ptrinfo, w -> watch.
+    st.active_pane = ActivePane::Locals;
+    let first_var = st.focused_locals()[0].name.clone();
+    assert_eq!(
+        st.handle_key_event(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT)),
+        UiAction::ExecuteCommand(format!("ptrinfo {first_var}"))
+    );
+    assert_eq!(
+        st.handle_key_event(key(KeyCode::Char('w'))),
+        UiAction::ExecuteCommand(format!("watch {first_var}"))
+    );
+
+    // Heap overlay opens with H / F9, renders, refreshes with r, closes with Esc.
+    assert_eq!(
+        st.handle_key_event(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT)),
+        UiAction::ShowHeapView
+    );
+    st.heap_overlay_view = Some(crate::snapshot::HeapOverlayView {
+        lines: vec![
+            "Heap usage (4 ranks):".into(),
+            "  [0-3]: 4.0 KiB live".into(),
+        ],
+    });
+    let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    let text = full_text(&render(&mut term, &mut st));
+    assert!(text.contains("Memory / Heap & GPU Summary"), "{text}");
+    assert!(text.contains("4.0 KiB live"), "{text}");
+    assert_eq!(
+        st.handle_key_event(key(KeyCode::Char('r'))),
+        UiAction::ShowHeapView
+    );
+    assert_eq!(st.handle_key_event(key(KeyCode::Esc)), UiAction::None);
+    assert!(st.heap_overlay_view.is_none());
 }

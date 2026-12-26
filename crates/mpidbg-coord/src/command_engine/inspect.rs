@@ -102,14 +102,28 @@ pub fn sort_buckets<T>(mut buckets: Vec<(RankSet, T)>) -> Vec<(RankSet, T)> {
 /// `[0-6, 8-15]: iter = 10`
 /// `[7]: iter = 9`
 pub fn format_eval_buckets(expr: &str, buckets: Vec<(RankSet, AggregatedPayload)>) -> String {
+    format_eval_buckets_with_fmt(expr, buckets, None)
+}
+
+/// Like [`format_eval_buckets`], optionally applying a GDB-style scalar format specifier
+/// (`/x`, `/X`, `/d`, `/u`, `/o`, `/t`, `/c`) when values parse as integers.
+pub fn format_eval_buckets_with_fmt(
+    expr: &str,
+    buckets: Vec<(RankSet, AggregatedPayload)>,
+    fmt: Option<char>,
+) -> String {
     let mut merged_vals: HashMap<String, RankSet> = HashMap::new();
     let mut merged_errs: HashMap<String, RankSet> = HashMap::new();
 
     for (rs, payload) in buckets {
         match payload {
             AggregatedPayload::EvalResult { value, .. } => {
+                let shown = match fmt {
+                    Some(spec) => format_value_with_spec(&value, spec),
+                    None => value,
+                };
                 merged_vals
-                    .entry(value)
+                    .entry(shown)
                     .and_modify(|acc| acc.union_assign(&rs))
                     .or_insert(rs);
             }
@@ -143,6 +157,171 @@ pub fn format_eval_buckets(expr: &str, buckets: Vec<(RankSet, AggregatedPayload)
         return format!("(no active ranks evaluated `{expr}`)");
     }
     ordered_lines
+        .into_iter()
+        .map(|(_, l)| l)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn parse_gdb_int(raw: &str) -> Option<i128> {
+    let tok = raw.split_whitespace().next()?;
+    if let Some(neg) = tok.strip_prefix('-') {
+        let mag = if let Some(h) = neg.strip_prefix("0x").or_else(|| neg.strip_prefix("0X")) {
+            i128::from_str_radix(h, 16).ok()?
+        } else {
+            neg.parse::<i128>().ok()?
+        };
+        Some(-mag)
+    } else if let Some(h) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
+        i128::from_str_radix(h, 16).ok()
+    } else if let Some(b) = tok.strip_prefix("0b").or_else(|| tok.strip_prefix("0B")) {
+        i128::from_str_radix(b, 2).ok()
+    } else {
+        tok.parse::<i128>().ok()
+    }
+}
+
+pub(super) fn format_value_with_spec(raw: &str, spec: char) -> String {
+    let Some(val) = parse_gdb_int(raw) else {
+        return raw.to_string();
+    };
+    let as_u64 = val as u64;
+    match spec {
+        'x' => format!("0x{as_u64:x}"),
+        'X' => format!("0x{as_u64:X}"),
+        'd' => format!("{val}"),
+        'u' => format!("{as_u64}"),
+        'o' => format!("0{as_u64:o}"),
+        't' => format!("0b{as_u64:b}"),
+        'c' => {
+            let b = (as_u64 & 0xff) as u8;
+            if b.is_ascii_graphic() || b == b' ' {
+                format!("{val} '{}'", b as char)
+            } else {
+                format!("{val} '\\x{b:02x}'")
+            }
+        }
+        _ => raw.to_string(),
+    }
+}
+
+/// Formats raw memory bytes returned by `read_arrays` for `x` / `examine`, collapsed by `RankSet`.
+pub(super) fn format_examined_bytes(
+    bytes: &[u8],
+    count: u32,
+    format: ExamineFormat,
+    unit: ExamineUnit,
+) -> String {
+    let u = unit.byte_size();
+    let max_elems = (bytes.len() / u).min(count as usize);
+    let cols = match unit {
+        ExamineUnit::Byte | ExamineUnit::Half => 8,
+        ExamineUnit::Word => 4,
+        ExamineUnit::Giant => 2,
+    };
+    let mut out = String::new();
+    for row in 0..max_elems.div_ceil(cols) {
+        let start = row * cols;
+        let end = (start + cols).min(max_elems);
+        let mut cells = Vec::with_capacity(end - start);
+        for idx in start..end {
+            let chunk = &bytes[idx * u..(idx + 1) * u];
+            let cell = match format {
+                ExamineFormat::Hex => match u {
+                    1 => format!("0x{:02x}", chunk[0]),
+                    2 => format!("0x{:04x}", u16::from_le_bytes(chunk.try_into().unwrap())),
+                    4 => format!("0x{:08x}", u32::from_le_bytes(chunk.try_into().unwrap())),
+                    _ => format!("0x{:016x}", u64::from_le_bytes(chunk.try_into().unwrap())),
+                },
+                ExamineFormat::Unsigned => match u {
+                    1 => format!("{}", chunk[0]),
+                    2 => format!("{}", u16::from_le_bytes(chunk.try_into().unwrap())),
+                    4 => format!("{}", u32::from_le_bytes(chunk.try_into().unwrap())),
+                    _ => format!("{}", u64::from_le_bytes(chunk.try_into().unwrap())),
+                },
+                ExamineFormat::Signed => match u {
+                    1 => format!("{}", chunk[0] as i8),
+                    2 => format!("{}", i16::from_le_bytes(chunk.try_into().unwrap())),
+                    4 => format!("{}", i32::from_le_bytes(chunk.try_into().unwrap())),
+                    _ => format!("{}", i64::from_le_bytes(chunk.try_into().unwrap())),
+                },
+                ExamineFormat::Float => match u {
+                    4 => format!("{}", f32::from_le_bytes(chunk.try_into().unwrap())),
+                    8 => format!("{}", f64::from_le_bytes(chunk.try_into().unwrap())),
+                    _ => format!("0x{:02x}", chunk[0]),
+                },
+                ExamineFormat::Binary => match u {
+                    1 => format!("0b{:08b}", chunk[0]),
+                    2 => format!("0b{:016b}", u16::from_le_bytes(chunk.try_into().unwrap())),
+                    4 => format!("0b{:032b}", u32::from_le_bytes(chunk.try_into().unwrap())),
+                    _ => format!("0b{:064b}", u64::from_le_bytes(chunk.try_into().unwrap())),
+                },
+                ExamineFormat::Char => {
+                    let b = chunk[0];
+                    if b.is_ascii_graphic() || b == b' ' {
+                        format!("'{}'", b as char)
+                    } else {
+                        format!("'\\x{b:02x}'")
+                    }
+                }
+            };
+            cells.push(cell);
+        }
+        if row > 0 {
+            out.push('\n');
+        }
+        out.push_str(&format!("  +{:04x}: {}", start * u, cells.join("  ")));
+    }
+    out
+}
+
+pub(super) fn format_examined_buckets(
+    expr: &str,
+    count: u32,
+    format: ExamineFormat,
+    unit: ExamineUnit,
+    buckets: Vec<(RankSet, AggregatedPayload)>,
+) -> String {
+    let mut merged: HashMap<String, RankSet> = HashMap::new();
+    let mut errors: HashMap<String, RankSet> = HashMap::new();
+    for (rs, payload) in buckets {
+        match payload {
+            AggregatedPayload::MemBytes(bytes) => {
+                let txt = format_examined_bytes(&bytes, count, format, unit);
+                merged
+                    .entry(txt)
+                    .and_modify(|acc| acc.union_assign(&rs))
+                    .or_insert(rs);
+            }
+            AggregatedPayload::Error { message } => {
+                errors
+                    .entry(message)
+                    .and_modify(|acc| acc.union_assign(&rs))
+                    .or_insert(rs);
+            }
+            _ => {}
+        }
+    }
+    let mut ordered: Vec<(u32, String)> = Vec::new();
+    for (txt, rs) in merged {
+        let min_r = rs.iter().next().unwrap_or(u32::MAX);
+        ordered.push((
+            min_r,
+            format!("{} ({expr}):\n{txt}", format_rank_ranges(&rs)),
+        ));
+    }
+    for (err, rs) in errors {
+        let min_r = rs.iter().next().unwrap_or(u32::MAX);
+        ordered.push((
+            min_r,
+            format!("{}: {expr} -> <error: {err}>", format_rank_ranges(&rs)),
+        ));
+    }
+    ordered.sort_by_key(|(m, _)| *m);
+    if ordered.is_empty() {
+        return format!("(no active ranks read `{expr}`)");
+    }
+    ordered
         .into_iter()
         .map(|(_, l)| l)
         .collect::<Vec<_>>()
