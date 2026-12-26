@@ -13,7 +13,7 @@ mpidbg --agent run -- mpirun -np 8 ./app     # short text report instead of a UI
 This package carries the two prebuilt programs (`mpidbg`, `mpidbg-daemon`) and their preload libraries; there is no
 Python module to import.
 
-- **Linux only**, glibc 2.28 or newer.
+- **Linux only**, glibc 2.28 or newer (`x86_64` supported; `aarch64` wheels are experimental).
 - **`gdb` 8.2 or newer is needed at run time** and is not included.
 - Install it into an environment that the compute nodes can see (a shared file system): `mpidbg` starts
   `mpidbg-daemon` on every node of the job from the path it was installed to. `uvx mpidbg` runs from the uv cache, so

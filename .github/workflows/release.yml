@@ -1,7 +1,7 @@
 # Build portable Linux release tarballs and Python wheels inside a manylinux_2_28 (glibc 2.28 / AlmaLinux 8)
 # container so binaries run cleanly on Rocky 8, RHEL 8/9, SLES 15, Cray COS, and Ubuntu 20.04+.
 # x86_64 is the supported build. aarch64 is experimental: the tarball name and the wheel summary say so, and
-# a failure there does not hold back a release. The wheels are attached to the GitHub release; nothing is uploaded to PyPI.
+# a failure there does not hold back a release. On stable v* tags (no hyphen), wheels are also published to PyPI via Trusted Publishing (OIDC).
 name: Release
 
 on:
@@ -81,10 +81,8 @@ jobs:
             TAG="${{ inputs.tag }}"
           fi
           NAME="mpidbg-${TAG}-${ARCH}-unknown-linux-gnu"
-          wheel_args=()
           if [ "${EXPERIMENTAL}" = "true" ]; then
             NAME="${NAME}-experimental"
-            wheel_args+=(--experimental)
           fi
           STAGE="dist/${NAME}"
           ./scripts/install.sh "${STAGE}" release
@@ -95,7 +93,7 @@ jobs:
           install -D -m 0644 packaging/modulefiles/mpidbg "${STAGE}/share/modulefiles/mpidbg/${TAG#v}"
           tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
           python3 packaging/wheel/build_wheel.py "${STAGE}" --plat-tag "manylinux_2_28_${ARCH}" \
-            --tag "${TAG}" --notices "${STAGE}/THIRD_PARTY_NOTICES" -o dist "${wheel_args[@]}"
+            --tag "${TAG}" --notices "${STAGE}/THIRD_PARTY_NOTICES" -o dist
           rm -rf "${STAGE}"
           (cd dist && for f in *; do sha256sum "$f" > "$f.sha256"; done)
           ls -lh dist/
@@ -150,3 +148,28 @@ jobs:
             extra+=(--prerelease)
           fi
           gh release create "${GITHUB_REF_NAME}" dist/* --generate-notes "${extra[@]}"
+
+  publish-pypi:
+    name: Publish wheels to PyPI
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/mpidbg
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: mpidbg-linux-*
+          merge-multiple: true
+          path: dist
+      - name: Keep only wheel files
+        run: |
+          find dist -type f ! -name '*.whl' -delete
+          ls -lh dist
+          test -n "$(ls -A dist/*.whl)"
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
