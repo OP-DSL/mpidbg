@@ -10,6 +10,7 @@ All notable changes to `mpidbg` are documented in this file.
 - **Post-mortem ELF core-file triage:** `mpidbg core <exe> <core-or-dir>...`, `mpidbg session start --core`, and MCP `triage_core` (8 typed MCP tools).
 - **DDT/TotalView ergonomics:** CLI `disas [N]` and `regs [filter]` (`info regs`), distributed array `sub=`/`roi=`/`range=` strided slicing and `diff=<expr2>`, and interactive TUI overlays for Breakpoints & Watchpoints (`B`/`F7`), Disassembly (`D`), and Registers (`R`).
 - **Fortran compiler validation & fixes:** verified Intel `ifx 2024.0.2` (Open MPI `5.0.11`, Intel MPI `2021.11`) and NVIDIA `nvfortran 23.11-0` (Open MPI `5.0.11`, NVHPC Open MPI `3.1.5`) across DWARF inspection, `run --msgq` (`use mpi` and `use mpi_f08`/`_f08ts_`), `ALLOCATE` heap tracking, and `INTEGER*8` ABI refusal; fixed `nvfortran -i8` DWARF `uses_mpi` detection via x86_64 `.plt`/`.text` call inspection, added `-integer-size 64` / `-integer-size:64` producer checks, and added Intel `ifx` `<mod>_mp_<proc>_` demangling.
+- **VS Code Remote-SSH & DAP server (`mpidbg dap`):** Debug Adapter Protocol server over stdio bridging `SessionController` / `CommandEngine` (launch, Slurm/PBS attach, ELF core triage, breakpoints, single-rank stepping, collapsed locals, disassembly, Debug Console REPL) with custom `mpidbg/*` endpoints and a Remote-SSH VS Code extension (`editors/vscode/`) rendering Parallel Stack Tree, Cross-Rank Sparklines, and MPI Message Queues / Deadlock Graph webviews with zero X11 forwarding.
 
 ## [0.1.0] - 2026-12-25
 

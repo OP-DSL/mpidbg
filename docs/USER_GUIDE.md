@@ -441,3 +441,75 @@ Build the application with `-fsanitize=address` (or `undefined`) for `--sanitize
 | `MPIDBG_HEAP_SUPPRESS` | unset | Suppression rules (`;` or newline separated) for `--heap` / `--heap-check`. |
 | `MPIDBG_HEAP_SITES` | `1` | Set to `0` to collect raw heap counters without frame-pointer call sites. |
 | `MPIDBG_HEAP_TRACK_MMAP` | `1` | Set to `0` to disable anonymous `mmap`/`munmap` tracking (keeps MPI/UCX hooks untouched). |
+
+## 16. VS Code Remote-SSH & DAP (`mpidbg dap`)
+
+`mpidbg dap` runs a Debug Adapter Protocol server over stdio (`Content-Length`-framed JSON), letting
+VS Code drive MPI jobs over **Remote-SSH** with zero X11 forwarding. The companion extension lives
+in [`editors/vscode/`](../editors/vscode/) (`extensionKind: ["workspace"]`, so it runs next to
+`mpidbg` on the remote cluster host while rendering source and webview panels locally).
+
+```bash
+cd editors/vscode
+npm install && npm run compile && npm test
+npm run package   # builds mpidbg-vscode-0.1.0.vsix; install on the Remote-SSH host
+```
+
+Example `.vscode/launch.json` configurations:
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "mpidbg",
+      "request": "launch",
+      "name": "mpidbg: Launch with mpirun",
+      "launcher": "mpirun",
+      "ranks": 4,
+      "program": "${workspaceFolder}/app",
+      "cwd": "${workspaceFolder}",
+      "msgq": true,
+      "stopOnEntry": true
+    },
+    {
+      "type": "mpidbg",
+      "request": "launch",
+      "name": "mpidbg: Launch with srun",
+      "launcher": "srun",
+      "launcherArgs": ["--overlap"],
+      "ranks": 4,
+      "program": "${workspaceFolder}/app",
+      "msgq": true
+    },
+    {
+      "type": "mpidbg",
+      "request": "attach",
+      "name": "mpidbg: Attach to Slurm job",
+      "slurmJob": 123456
+    },
+    {
+      "type": "mpidbg",
+      "request": "attach",
+      "name": "mpidbg: Inspect ELF core dumps",
+      "core": {
+        "program": "${workspaceFolder}/app",
+        "cores": ["${workspaceFolder}/cores"]
+      }
+    }
+  ]
+}
+```
+
+- **Standard DAP features:** source & function breakpoints (including conditional breakpoints),
+  single-rank (`singleThread`) or focused-set stepping (`next`/`stepIn`/`stepOut`/`continue`),
+  per-rank & rank-collapsed locals, registers, disassembly, hover evaluation, and full `mpidbg`
+  command execution in the Debug Console (`ranks`, `focus`, `why-diverged`, `deadlock`, `array`, ...).
+- **Custom MPI panels (Activity Bar → mpidbg MPI):**
+  - **Parallel Stack Tree** (`mpidbg/stackTree`) — merged call paths with rank-count bars,
+    divergence badges, pset focus pills, and click-to-jump-to-source.
+  - **Cross-Rank Sparklines** (`mpidbg/sparklines`) — numeric locals and watched expressions with
+    inline SVG sparklines (amber outliers, red NaN/Inf markers) and **Focus Outliers**.
+  - **MPI Message Queues** (`mpidbg/messageQueues`) — SVG wait-for deadlock graph, collective
+    mismatch / incomplete collective alerts, pending queue table, and **Focus Deadlocked**.
+- **Remote settings:** `mpidbg.binaryPath` (default `"mpidbg"`) and `mpidbg.extraArgs`.
