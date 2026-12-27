@@ -1425,30 +1425,38 @@ impl Decoder for MpidbgFrameCodec {
         if body_len > MAX_FRAME_BYTES {
             return Err(ProtocolError::FrameTooLarge(body_len));
         }
+        let flag = src[4];
         let tag_len = match self.rx {
-            CodecMode::Plain => 0,
-            CodecMode::HmacSha256 { .. } => 32,
-            CodecMode::AeadChaCha20Poly1305 { .. } => AEAD_TAG_LEN,
+            CodecMode::Plain => {
+                if (flag & FLAG_AEAD) != 0 {
+                    return Err(ProtocolError::InvalidMac);
+                }
+                0
+            }
+            CodecMode::HmacSha256 { .. } => {
+                if (flag & FLAG_AEAD) != 0 {
+                    return Err(ProtocolError::InvalidMac);
+                }
+                32
+            }
+            CodecMode::AeadChaCha20Poly1305 { .. } => {
+                if (flag & FLAG_AEAD) == 0 {
+                    return Err(ProtocolError::InvalidMac);
+                }
+                AEAD_TAG_LEN
+            }
         };
         let total = 5 + body_len + tag_len;
         if src.len() < total {
             src.reserve(total - src.len());
             return Ok(None);
         }
-        let flag = src[4];
         src.advance(5);
         let mut payload = src.split_to(body_len);
         match &mut self.rx {
-            CodecMode::Plain => {
-                if (flag & FLAG_AEAD) != 0 {
-                    return Err(ProtocolError::InvalidMac);
-                }
-            }
+            CodecMode::Plain => {}
             CodecMode::HmacSha256 { key, seq } => {
                 let tag_bytes = src.split_to(32);
-                if (flag & FLAG_AEAD) != 0 {
-                    return Err(ProtocolError::InvalidMac);
-                }
                 let mut got = [0u8; 32];
                 got.copy_from_slice(&tag_bytes);
                 let expected = overlay_frame_mac(key, *seq, flag, &payload);
@@ -1461,9 +1469,6 @@ impl Decoder for MpidbgFrameCodec {
                 let tag_bytes = src.split_to(AEAD_TAG_LEN);
                 if *seq == u64::MAX {
                     return Err(ProtocolError::NonceExhausted);
-                }
-                if (flag & FLAG_AEAD) == 0 {
-                    return Err(ProtocolError::InvalidMac);
                 }
                 let mut got = [0u8; AEAD_TAG_LEN];
                 got.copy_from_slice(&tag_bytes);
