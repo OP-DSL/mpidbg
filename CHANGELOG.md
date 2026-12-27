@@ -2,6 +2,15 @@
 
 All notable changes to `mpidbg` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Overlay transport encryption (`PROTOCOL_VERSION = 7`):** pure-Rust RFC 8439 ChaCha20-Poly1305 AEAD encryption enabled by default with authenticated mode negotiation and `MPIDBG_OVERLAY_ENCRYPT=0` HMAC-SHA256-only opt-out (zero OpenSSL or new crate dependencies).
+- **Native `aarch64` `.eh_frame` CFI unwinding:** Linux `aarch64` out-of-process unwinding with `NT_ARM_PAC_MASK` stripping, `DW_CFA_AARCH64_negate_ra_state` sanitization, frame-pointer fallback, and `rt_sigreturn` recovery, exercised on native `ubuntu-24.04-arm` CI runners.
+- **Post-mortem ELF core-file triage:** `mpidbg core <exe> <core-or-dir>...`, `mpidbg session start --core`, and MCP `triage_core` (8 typed MCP tools).
+- **DDT/TotalView ergonomics:** CLI `disas [N]` and `regs [filter]` (`info regs`), distributed array `sub=`/`roi=`/`range=` strided slicing and `diff=<expr2>`, and interactive TUI overlays for Breakpoints & Watchpoints (`B`/`F7`), Disassembly (`D`), and Registers (`R`).
+- **Fortran compiler validation & fixes:** verified Intel `ifx 2024.0.2` (Open MPI `5.0.11`, Intel MPI `2021.11`) and NVIDIA `nvfortran 23.11-0` (Open MPI `5.0.11`, NVHPC Open MPI `3.1.5`) across DWARF inspection, `run --msgq` (`use mpi` and `use mpi_f08`/`_f08ts_`), `ALLOCATE` heap tracking, and `INTEGER*8` ABI refusal; fixed `nvfortran -i8` DWARF `uses_mpi` detection via x86_64 `.plt`/`.text` call inspection, added `-integer-size 64` / `-integer-size:64` producer checks, and added Intel `ifx` `<mod>_mp_<proc>_` demangling.
+
 ## [0.1.0] - 2026-12-25
 
 Initial release of `mpidbg`, an open-source scalable parallel debugger for MPI programs on HPC clusters.
