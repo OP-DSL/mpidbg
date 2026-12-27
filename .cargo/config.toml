@@ -1,0 +1,10 @@
+# On HPE Cray EX systems, `cc` on PATH is the Cray MPI compiler wrapper: under PrgEnv-cray it
+# injects Cray clang `-plugin-opt=` flags rejected by Rust 1.90+'s default `rust-lld`, and can
+# implicitly link Cray MPI/PMI libraries into the debugger binaries. Use plain `gcc` on Linux
+# instead (matching crates/mpidbg-daemon/build.rs); override with
+# `CARGO_TARGET_<TRIPLE>_LINKER=<cc>` on systems without `gcc`.
+[target.x86_64-unknown-linux-gnu]
+linker = "gcc"
+
+[target.aarch64-unknown-linux-gnu]
+linker = "gcc"

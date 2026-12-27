@@ -475,9 +475,19 @@ Example `.vscode/launch.json` configurations:
     {
       "type": "mpidbg",
       "request": "launch",
-      "name": "mpidbg: Launch with srun",
+      "name": "mpidbg: Launch in existing Slurm job",
       "launcher": "srun",
-      "launcherArgs": ["--overlap"],
+      "launcherArgs": ["--jobid=123456", "--overlap"],
+      "ranks": 4,
+      "program": "${workspaceFolder}/app",
+      "msgq": true
+    },
+    {
+      "type": "mpidbg",
+      "request": "launch",
+      "name": "mpidbg: Submit new Slurm job (srun)",
+      "launcher": "srun",
+      "launcherArgs": ["-p", "cpu", "-N", "1", "-t", "00:15:00"],
       "ranks": 4,
       "program": "${workspaceFolder}/app",
       "msgq": true

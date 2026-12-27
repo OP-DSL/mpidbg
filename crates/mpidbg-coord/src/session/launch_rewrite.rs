@@ -220,6 +220,7 @@ pub fn rewrite_launch_command_with(
         "--mem",
         "--mem-per-cpu",
         "--job-name",
+        "--jobid",
         "--account",
         "--qos",
         "--reservation",

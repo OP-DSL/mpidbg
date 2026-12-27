@@ -26,6 +26,7 @@
   ],
   "main": "./out/extension.js",
   "scripts": {
+    "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "test": "node src/test.mjs",
@@ -296,10 +297,31 @@
           {
             "type": "mpidbg",
             "request": "launch",
-            "name": "mpidbg: Launch with srun",
+            "name": "mpidbg: Launch in existing Slurm job",
             "launcher": "srun",
             "launcherArgs": [
+              "--jobid=123456",
               "--overlap"
+            ],
+            "ranks": 4,
+            "program": "${workspaceFolder}/app",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "msgq": true,
+            "stopOnEntry": true
+          },
+          {
+            "type": "mpidbg",
+            "request": "launch",
+            "name": "mpidbg: Submit new Slurm job (srun)",
+            "launcher": "srun",
+            "launcherArgs": [
+              "-p",
+              "cpu",
+              "-N",
+              "1",
+              "-t",
+              "00:15:00"
             ],
             "ranks": 4,
             "program": "${workspaceFolder}/app",
@@ -339,6 +361,46 @@
               "launcher": "mpirun",
               "ranks": 4,
               "program": "^\"\\${workspaceFolder}/${1:app}\"",
+              "msgq": true,
+              "stopOnEntry": true
+            }
+          },
+          {
+            "label": "mpidbg: Launch in existing Slurm job (srun)",
+            "description": "Start a new MPI step inside an existing Slurm allocation",
+            "body": {
+              "type": "mpidbg",
+              "request": "launch",
+              "name": "mpidbg: Launch in Slurm job",
+              "launcher": "srun",
+              "launcherArgs": [
+                "--jobid=${1:123456}",
+                "--overlap"
+              ],
+              "ranks": 4,
+              "program": "^\"\\${workspaceFolder}/${2:app}\"",
+              "msgq": true,
+              "stopOnEntry": true
+            }
+          },
+          {
+            "label": "mpidbg: Submit new Slurm job (srun)",
+            "description": "Allocate a new Slurm job with srun and connect automatically once started",
+            "body": {
+              "type": "mpidbg",
+              "request": "launch",
+              "name": "mpidbg: Submit Slurm job",
+              "launcher": "srun",
+              "launcherArgs": [
+                "-p",
+                "${1:cpu}",
+                "-N",
+                "${2:1}",
+                "-t",
+                "${3:00:15:00}"
+              ],
+              "ranks": 4,
+              "program": "^\"\\${workspaceFolder}/${4:app}\"",
               "msgq": true,
               "stopOnEntry": true
             }
