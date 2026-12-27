@@ -48,6 +48,30 @@ in Remote Settings.
     },
     {
       "type": "mpidbg",
+      "request": "launch",
+      "name": "mpidbg: Launch in existing Slurm job",
+      "launcher": "srun",
+      "launcherArgs": ["--jobid=123456", "--overlap"],
+      "ranks": 4,
+      "program": "${workspaceFolder}/app",
+      "cwd": "${workspaceFolder}",
+      "msgq": true,
+      "stopOnEntry": true
+    },
+    {
+      "type": "mpidbg",
+      "request": "launch",
+      "name": "mpidbg: Submit new Slurm job (srun)",
+      "launcher": "srun",
+      "launcherArgs": ["-p", "cpu", "-N", "1", "-t", "00:15:00"],
+      "ranks": 4,
+      "program": "${workspaceFolder}/app",
+      "cwd": "${workspaceFolder}",
+      "msgq": true,
+      "stopOnEntry": true
+    },
+    {
+      "type": "mpidbg",
       "request": "attach",
       "name": "mpidbg: Attach to Slurm job",
       "slurmJob": 123456
@@ -64,6 +88,11 @@ in Remote Settings.
   ]
 }
 ```
+
+### Slurm notes
+- **Existing allocation (`srun`):** `--jobid=123456` (or `"--jobid", "123456"`) starts a new MPI step inside an existing `salloc`/`sbatch` allocation from a login node; omit `--jobid` if VS Code Remote-SSH is already running inside the allocation.
+- **Submit a new Slurm job and connect automatically (`srun`):** supported directly! `mpidbg` pauses its startup timeout while Slurm reports the job queued (up to `MPIDBG_QUEUE_TIMEOUT`, default `1800` s / 30 min), connects automatically as soon as the allocation starts, and runs `scancel` if the launch is cancelled.
+- **`sbatch` jobs:** automatic `sbatch` submit-and-attach is not built in — use `"request": "attach", "slurmJob": <JOBID>` once the job is running, or run `mpidbg --offline` / `--agent` inside your batch script.
 
 In the Debug Console (`evaluate` with `context: "repl"`), any `mpidbg` command (`ranks`, `focus`,
 `why-diverged`, `deadlock`, `array`, ...) works directly alongside normal expression evaluation.

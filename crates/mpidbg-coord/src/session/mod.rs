@@ -141,6 +141,20 @@ mod tests {
         let rw = rewrite_launch_command(&mpiexec, daemon, "10.0.0.1:9000", "s").unwrap();
         assert_eq!(&rw.args[..4], ["-genv", "OMP_NUM_THREADS", "4", "-n"]);
         assert_eq!(rw.args.last().unwrap(), "./a");
+
+        // Existing Slurm allocation targeted from a login node via space-separated `--jobid`.
+        let srun_jobid: Vec<String> =
+            ["srun", "--jobid", "123456", "--overlap", "-n", "4", "./app"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+        let rw = rewrite_launch_command(&srun_jobid, daemon, "10.0.0.1:9000", "s").unwrap();
+        assert_eq!(rw.program, "srun");
+        assert_eq!(rw.expected_ranks, Some(4));
+        let shim = rw.args.iter().position(|a| a == "--rank-shim").unwrap();
+        assert_eq!(&rw.args[..5], ["--jobid", "123456", "--overlap", "-n", "4"]);
+        assert_eq!(rw.args[shim - 1], "/opt/mpidbg/mpidbg-daemon");
+        assert_eq!(rw.args.last().unwrap(), "./app");
     }
 
     #[test]
