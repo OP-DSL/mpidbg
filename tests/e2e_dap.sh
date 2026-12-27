@@ -20,6 +20,7 @@ export TMPDIR="${PWD}/target/tmp"; mkdir -p "${TMPDIR}"
 python3 - <<'PYEOF'
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -112,6 +113,26 @@ class DapClient:
             if ev["event"] == event_name and (predicate is None or predicate(ev)):
                 return self.events.pop(i)
         while True:
+            msg = self.read_msg()
+            if msg["type"] == "event":
+                if msg["event"] == event_name and (predicate is None or predicate(msg)):
+                    return msg
+                self.events.append(msg)
+            else:
+                raise AssertionError(f"unexpected non-event while waiting for {event_name}: {msg}")
+
+    def wait_event_timeout(self, event_name, predicate=None, timeout_s=5.0):
+        for i, ev in enumerate(self.events):
+            if ev["event"] == event_name and (predicate is None or predicate(ev)):
+                return self.events.pop(i)
+        deadline = time.monotonic() + timeout_s
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise AssertionError(f"timed out waiting for DAP event {event_name}; seen={self.events}")
+            ready, _, _ = select.select([self.proc.stdout], [], [], rem)
+            if not ready:
+                raise AssertionError(f"timed out waiting for DAP event {event_name}; seen={self.events}")
             msg = self.read_msg()
             if msg["type"] == "event":
                 if msg["event"] == event_name and (predicate is None or predicate(msg)):
@@ -238,5 +259,64 @@ assert cycle_ranks == {0, 1}, f"expected cycle over ranks {{0, 1}}, got {cycle_r
 c2.request("disconnect", {"terminateDebuggee": True})
 c2.close()
 print("PASS: DAP Session 2")
+
+print("=== DAP Session 3: live printf streaming while stepping (2 ranks, no fflush) ===")
+live_src = os.path.join(os.environ["TMPDIR"], "dap_live_printf.c")
+live_bin = os.path.join(os.environ["TMPDIR"], "dap_live_printf")
+with open(live_src, "w", encoding="utf-8") as f:
+    f.write(
+        "#include <mpi.h>\n"
+        "#include <stdio.h>\n"
+        "int main(int argc, char **argv) {\n"
+        "    int rank = 0;\n"
+        "    MPI_Init(&argc, &argv);\n"
+        "    MPI_Comm_rank(MPI_COMM_WORLD, &rank);\n"
+        "    if (rank == 0) {\n"
+        "        printf(\"live-step-line rank=%d\\n\", rank);\n"
+        "    }\n"
+        "    MPI_Barrier(MPI_COMM_WORLD);\n"
+        "    MPI_Finalize();\n"
+        "    return 0;\n"
+        "}\n"
+    )
+subprocess.run(
+    ["mpicc", "-g", "-O0", "-fno-omit-frame-pointer", "-o", live_bin, live_src],
+    check=True,
+)
+with open(live_src, "r", encoding="utf-8") as f:
+    printf_line = next(i for i, l in enumerate(f, start=1) if "live-step-line" in l)
+
+c3 = DapClient()
+c3.request("initialize", {"adapterID": "mpidbg"})
+c3.wait_event("initialized")
+c3.request(
+    "launch",
+    {
+        "command": base_2 + [live_bin],
+        "cwd": os.getcwd(),
+        "stopOnEntry": False,
+    },
+)
+bp3 = c3.request(
+    "setBreakpoints",
+    {"source": {"path": live_src}, "breakpoints": [{"line": printf_line}]},
+)
+assert bp3["breakpoints"][0]["verified"] is True, f"printf bp not verified: {bp3}"
+c3.request("configurationDone")
+st3 = c3.wait_event("stopped")
+assert st3["body"]["reason"] == "breakpoint", f"expected breakpoint stop: {st3}"
+c3.request("next", {"threadId": 1, "singleThread": True})
+step3 = c3.wait_event("stopped")
+assert step3["body"]["reason"] == "step", f"expected step stop: {step3}"
+out_ev = c3.wait_event_timeout(
+    "output",
+    predicate=lambda ev: ev["body"].get("category") == "stdout"
+    and "live-step-line rank=0" in ev["body"].get("output", ""),
+    timeout_s=5.0,
+)
+assert "live-step-line rank=0" in out_ev["body"]["output"], f"unexpected output event: {out_ev}"
+c3.request("disconnect", {"terminateDebuggee": True})
+c3.close()
+print("PASS: DAP Session 3")
 print("=== WI-095 E2E DAP Integration Test PASSED ===")
 PYEOF

@@ -239,6 +239,16 @@ impl SessionController {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        let is_srun = Path::new(&rewritten.program)
+            .file_name()
+            .and_then(|s| s.to_str())
+            == Some("srun");
+        if is_srun
+            && std::env::var_os("SLURM_UNBUFFEREDIO").is_none()
+            && !extra_env.iter().any(|(k, _)| k == "SLURM_UNBUFFEREDIO")
+        {
+            cmd.env("SLURM_UNBUFFEREDIO", "1");
+        }
         for (k, v) in extra_env {
             cmd.env(k, v);
         }
