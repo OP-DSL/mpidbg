@@ -98,6 +98,31 @@ pub fn tool_definitions() -> Value {
     let var_array_schema = json!({ "type": "array", "items": var_entry_schema() });
     let nullable_string = json!({ "type": ["string", "null"] });
     let string_array = json!({ "type": "array", "items": { "type": "string" } });
+    let triage_output_schema = json!({
+        "type": "object",
+        "properties": {
+            "schema_version": { "type": "integer" },
+            "outcome": { "type": "string" },
+            "outcome_detail": { "type": "string" },
+            "world_size": { "type": "integer" },
+            "nodes": { "type": "integer" },
+            "duration_s": { "type": "number" },
+            "affected_ranks": nullable_string,
+            "signal": nullable_string,
+            "primary_location": nullable_string,
+            "sites": string_array,
+            "divergent_vars": var_array_schema,
+            "divergent_globals": var_array_schema,
+            "deadlock_summary": nullable_string,
+            "mpi_state": { "type": "object" },
+            "optimized_out_fraction": nullable_string,
+            "stack_tree": { "type": "string" },
+            "stderr_excerpt": string_array,
+            "suggested_next_step": { "type": "string" },
+            "suggestions": string_array
+        },
+        "required": ["schema_version", "outcome", "suggested_next_step"]
+    });
 
     json!({
         "tools": [
@@ -142,35 +167,42 @@ pub fn tool_definitions() -> Value {
                     },
                     "required": ["launch_argv"]
                 },
-                "outputSchema": {
+                "outputSchema": triage_output_schema
+            },
+            {
+                "name": "triage_core",
+                "description": "One-shot post-mortem triage of ELF core dumps (`mpidbg --agent --json core <exe> <cores...>`). Accepts individual core file paths and/or directories containing core files. Returns the same structured JSON digest as `triage_run`.",
+                "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "schema_version": { "type": "integer" },
-                        "outcome": { "type": "string" },
-                        "outcome_detail": { "type": "string" },
-                        "world_size": { "type": "integer" },
-                        "nodes": { "type": "integer" },
-                        "duration_s": { "type": "number" },
-                        "affected_ranks": nullable_string,
-                        "signal": nullable_string,
-                        "primary_location": nullable_string,
-                        "sites": string_array,
-                        "divergent_vars": var_array_schema,
-                        "divergent_globals": var_array_schema,
-                        "deadlock_summary": nullable_string,
-                        "mpi_state": { "type": "object" },
-                        "optimized_out_fraction": nullable_string,
-                        "stack_tree": { "type": "string" },
-                        "stderr_excerpt": string_array,
-                        "suggested_next_step": { "type": "string" },
-                        "suggestions": string_array
+                        "exe": {
+                            "type": "string",
+                            "description": "Path to the executable that produced the core dumps."
+                        },
+                        "cores": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "minItems": 1,
+                            "description": "Paths to ELF core files and/or directories containing core files."
+                        },
+                        "max_time": {
+                            "type": "integer",
+                            "minimum": 5,
+                            "default": 60,
+                            "description": "Overall cap in seconds for post-mortem triage."
+                        },
+                        "cwd": {
+                            "type": "string",
+                            "description": "Optional working directory."
+                        }
                     },
-                    "required": ["schema_version", "outcome", "suggested_next_step"]
-                }
+                    "required": ["exe", "cores"]
+                },
+                "outputSchema": triage_output_schema
             },
             {
                 "name": "session_start",
-                "description": "Start a persistent background `mpidbg session` holding the MPI job stopped after MPI_Init so follow-up commands (`why_diverged`, `deadlock`, `session_exec`) run without relaunching mpirun/srun.",
+                "description": "Start a persistent background `mpidbg session` holding the MPI job stopped after MPI_Init (or opening ELF core files when `core: true`) so follow-up commands (`why_diverged`, `deadlock`, `session_exec`) run without relaunching mpirun/srun.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -182,7 +214,12 @@ pub fn tool_definitions() -> Value {
                             "type": "array",
                             "items": { "type": "string" },
                             "minItems": 1,
-                            "description": "Full MPI launcher command as argv array."
+                            "description": "Full MPI launcher command as argv array, or `[exe, core_or_dir, ...]` when `core` is true."
+                        },
+                        "core": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Open post-mortem ELF core files (`mpidbg session start --core -- <exe> <cores...>`) instead of launching a live MPI job."
                         },
                         "msgq": {
                             "type": "boolean",
@@ -517,21 +554,79 @@ fn default_session_id() -> String {
     format!("mcp-{}", std::process::id())
 }
 
-/// `launch_argv`: a non-empty array in which every element is a string.
-fn launch_argv_of(args: &Value) -> std::result::Result<Vec<String>, String> {
+/// A non-empty array of strings for `key`.
+fn string_array_of(args: &Value, key: &str) -> std::result::Result<Vec<String>, String> {
     let arr = args
-        .get("launch_argv")
+        .get(key)
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
-        .ok_or("launch_argv must be a non-empty array of strings")?;
+        .ok_or_else(|| format!("{key} must be a non-empty array of strings"))?;
     arr.iter()
         .enumerate()
         .map(|(i, v)| {
             v.as_str()
                 .map(String::from)
-                .ok_or_else(|| format!("launch_argv[{i}] must be a string, got {v}"))
+                .ok_or_else(|| format!("{key}[{i}] must be a string, got {v}"))
         })
         .collect()
+}
+
+/// `launch_argv`: a non-empty array in which every element is a string.
+fn launch_argv_of(args: &Value) -> std::result::Result<Vec<String>, String> {
+    string_array_of(args, "launch_argv")
+}
+
+fn parse_agent_digest_tool_result(
+    ok: bool,
+    stdout: &str,
+    stderr: &str,
+    fallback_next: &str,
+    error_next: &str,
+) -> Value {
+    match serde_json::from_str::<AgentDigestJson>(stdout.trim()) {
+        Ok(digest) => {
+            let deadlock_summary = summarize_deadlock_from_digest(&digest);
+            let suggested_next_step = digest
+                .suggestions
+                .iter()
+                .find(|s| !s.contains("mpidbg"))
+                .cloned()
+                .unwrap_or_else(|| fallback_next.to_string());
+            let payload = json!({
+                "schema_version": digest.schema_version,
+                "outcome": digest.outcome,
+                "outcome_detail": digest.outcome_detail,
+                "world_size": digest.world_size,
+                "nodes": digest.nodes,
+                "duration_s": digest.duration_s,
+                "affected_ranks": digest.affected_ranks,
+                "signal": digest.signal,
+                "primary_location": digest.primary_location,
+                "sites": digest.sites,
+                "divergent_vars": digest.divergent_vars,
+                "divergent_globals": digest.divergent_globals,
+                "deadlock_summary": deadlock_summary,
+                "mpi_state": digest.mpi_state,
+                "optimized_out_fraction": digest.optimized_out_fraction,
+                "stack_tree": digest.stack_tree,
+                "stderr_excerpt": digest.stderr_excerpt,
+                "suggested_next_step": suggested_next_step,
+                "suggestions": digest.suggestions,
+            });
+            wrap_tool_result(payload, false)
+        }
+        Err(e) => wrap_tool_result(
+            json!({
+                "outcome": "error",
+                "error": format!("failed to parse --agent --json output: {e}"),
+                "exit_ok": ok,
+                "stdout": cap_text(stdout),
+                "stderr": cap_text(stderr),
+                "suggested_next_step": error_next,
+            }),
+            true,
+        ),
+    }
 }
 
 /// An optional boolean argument: absent means `default`, a value of another type is an error.
@@ -786,53 +881,80 @@ async fn handle_tool_call(
                 SubcommandOutcome::Completed { ok, stdout, stderr } => (ok, stdout, stderr),
             };
 
-            match serde_json::from_str::<AgentDigestJson>(stdout.trim()) {
-                Ok(digest) => {
-                    let deadlock_summary = summarize_deadlock_from_digest(&digest);
-                    let suggested_next_step = digest
-                        .suggestions
-                        .iter()
-                        .find(|s| !s.contains("mpidbg"))
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            "Review primary_location and divergent_vars above, then call `session_start` to inspect the job interactively."
-                                .into()
-                        });
-                    let payload = json!({
-                        "schema_version": digest.schema_version,
-                        "outcome": digest.outcome,
-                        "outcome_detail": digest.outcome_detail,
-                        "world_size": digest.world_size,
-                        "nodes": digest.nodes,
-                        "duration_s": digest.duration_s,
-                        "affected_ranks": digest.affected_ranks,
-                        "signal": digest.signal,
-                        "primary_location": digest.primary_location,
-                        "sites": digest.sites,
-                        "divergent_vars": digest.divergent_vars,
-                        "divergent_globals": digest.divergent_globals,
-                        "deadlock_summary": deadlock_summary,
-                        "mpi_state": digest.mpi_state,
-                        "optimized_out_fraction": digest.optimized_out_fraction,
-                        "stack_tree": digest.stack_tree,
-                        "stderr_excerpt": digest.stderr_excerpt,
-                        "suggested_next_step": suggested_next_step,
-                        "suggestions": digest.suggestions,
-                    });
-                    Ok(Some(wrap_tool_result(payload, false)))
+            Ok(Some(parse_agent_digest_tool_result(
+                ok,
+                &stdout,
+                &stderr,
+                "Review primary_location and divergent_vars above, then call `session_start` to inspect the job interactively.",
+                "Check launch_argv and stderr; ensure the binary exists and mpirun/srun is in PATH.",
+            )))
+        }
+        "triage_core" => {
+            let core_exe = match args.get("exe").and_then(Value::as_str) {
+                Some(s) if !s.trim().is_empty() && !s.starts_with('-') => s.to_string(),
+                _ => return bad_args("exe must be a non-empty executable path"),
+            };
+            let cores = match string_array_of(&args, "cores") {
+                Ok(v)
+                    if v.iter()
+                        .all(|c| !c.trim().is_empty() && !c.starts_with('-')) =>
+                {
+                    v
                 }
-                Err(e) => Ok(Some(wrap_tool_result(
-                    json!({
-                        "outcome": "error",
-                        "error": format!("failed to parse --agent --json output: {e}"),
-                        "exit_ok": ok,
-                        "stdout": cap_text(&stdout),
-                        "stderr": cap_text(&stderr),
-                        "suggested_next_step": "Check launch_argv and stderr; ensure the binary exists and mpirun/srun is in PATH."
-                    }),
-                    true,
-                ))),
+                Ok(_) => return bad_args("cores entries must be non-empty paths"),
+                Err(e) => return bad_args(e),
+            };
+            let max_time = match opt_u64(&args, "max_time", 60, 5) {
+                Ok(n) => n,
+                Err(e) => return bad_args(e),
+            };
+            let cwd = args.get("cwd").and_then(Value::as_str);
+
+            let out_dir = match mpidbg_protocol::secure_runtime_dir() {
+                Ok(d) => d,
+                Err(e) => {
+                    return bad_args(format!(
+                        "no private runtime directory for the report files: {e}"
+                    ))
+                }
+            };
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let out_base = out_dir.join(format!("mcp-core-{}-{stamp}", std::process::id()));
+
+            let mut cli_args = vec![
+                "--offline".into(),
+                "--agent".into(),
+                "--json".into(),
+                "--max-time".into(),
+                max_time.to_string(),
+                "-o".into(),
+                out_base.to_string_lossy().into_owned(),
+                "core".into(),
+                core_exe,
+            ];
+            cli_args.extend(cores);
+
+            let outcome =
+                run_mpidbg_subcommand(exe, &cli_args, cwd, max_time.saturating_add(30), cancel_rx)
+                    .await?;
+            for ext in ["md", "html", "json", "digest.json"] {
+                let _ = std::fs::remove_file(format!("{}.{ext}", out_base.display()));
             }
+            let (ok, stdout, stderr) = match outcome {
+                SubcommandOutcome::Cancelled => return Ok(None),
+                SubcommandOutcome::Completed { ok, stdout, stderr } => (ok, stdout, stderr),
+            };
+
+            Ok(Some(parse_agent_digest_tool_result(
+                ok,
+                &stdout,
+                &stderr,
+                "Review primary_location, signal, and stack_tree above, or call `session_start` with `core: true` to inspect locals, disassembly, and registers.",
+                "Check exe, cores, and stderr; ensure valid ELF core files match the executable.",
+            )))
         }
         "session_start" => {
             let id = match session_id_of(&args) {
@@ -844,13 +966,16 @@ async fn handle_tool_call(
                 Ok(v) => v,
                 Err(e) => return bad_args(e),
             };
-            let (msgq, heap, hang_timeout) = match (
+            let (core, msgq, heap, hang_timeout) = match (
+                opt_bool(&args, "core", false),
                 opt_bool(&args, "msgq", true),
                 opt_bool(&args, "heap", false),
                 opt_u64(&args, "hang_timeout", 10, 1),
             ) {
-                (Ok(a), Ok(b), Ok(c)) => (a, b, c),
-                (Err(e), ..) | (_, Err(e), _) | (_, _, Err(e)) => return bad_args(e),
+                (Ok(co), Ok(a), Ok(b), Ok(c)) => (co, a, b, c),
+                (Err(e), ..) | (_, Err(e), ..) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+                    return bad_args(e)
+                }
             };
             let cwd = args.get("cwd").and_then(Value::as_str);
 
@@ -862,11 +987,20 @@ async fn handle_tool_call(
                 "--hang-timeout".into(),
                 hang_timeout.to_string(),
             ];
-            if msgq {
-                cli_args.push("--msgq".into());
-            }
-            if heap {
-                cli_args.push("--heap".into());
+            if core {
+                if launch_argv.len() < 2 {
+                    return bad_args(
+                        "when core is true, launch_argv must be [exe, core_or_dir, ...]",
+                    );
+                }
+                cli_args.push("--core".into());
+            } else {
+                if msgq {
+                    cli_args.push("--msgq".into());
+                }
+                if heap {
+                    cli_args.push("--heap".into());
+                }
             }
             cli_args.push("--".into());
             cli_args.extend(launch_argv);
@@ -1308,7 +1442,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_tool_catalog_exposes_all_seven_typed_tools_with_output_schemas() {
+    fn mcp_tool_catalog_exposes_all_eight_typed_tools_with_output_schemas() {
         let catalog = tool_definitions();
         let tools = catalog["tools"].as_array().expect("tools array");
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
@@ -1316,6 +1450,7 @@ mod tests {
             names,
             vec![
                 "triage_run",
+                "triage_core",
                 "session_start",
                 "session_exec",
                 "session_status",

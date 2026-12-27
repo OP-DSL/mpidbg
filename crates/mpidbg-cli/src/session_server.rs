@@ -51,7 +51,10 @@ pub enum SessionAction {
         /// `MPI_Init` are not a hang. `set wait-timeout N` changes it later.
         #[arg(long, default_value_t = 10)]
         hang_timeout: u64,
-        /// Launcher command (`mpirun -np 4 ./app` or `srun -n 8 ./app`).
+        /// Open post-mortem ELF core files instead of launching a live MPI job (`<exe> <core>...`).
+        #[arg(long)]
+        core: bool,
+        /// Launcher command (`mpirun -np 4 ./app` or `srun -n 8 ./app`), or `<exe> <core>...` with `--core`.
         #[arg(required = true, trailing_var_arg = true)]
         argv: Vec<String>,
     },
@@ -102,6 +105,8 @@ pub enum SessionAction {
         mem_threshold: Option<String>,
         #[arg(long, default_value_t = 10)]
         hang_timeout: u64,
+        #[arg(long)]
+        core: bool,
         #[arg(required = true, trailing_var_arg = true)]
         argv: Vec<String>,
     },
@@ -194,8 +199,12 @@ pub async fn handle_session_command(
             msgq,
             mem_threshold,
             hang_timeout,
+            core,
             argv,
         } => {
+            if core && argv.len() < 2 {
+                bail!("--core requires <executable> <core-or-dir>...");
+            }
             if let Some(spec) = &heap_check {
                 mpidbg_protocol::validate_heap_check_spec(spec)
                     .map_err(|e| anyhow::anyhow!("--heap-check `{spec}`: {e}"))?;
@@ -258,6 +267,9 @@ pub async fn handle_session_command(
             }
             for ca in heap_custom_alloc {
                 cmd.arg("--heap-custom-alloc").arg(ca);
+            }
+            if core {
+                cmd.arg("--core");
             }
             cmd.arg("--").args(&argv);
             cmd.stdin(Stdio::null())
@@ -361,6 +373,7 @@ pub async fn handle_session_command(
             msgq,
             mem_threshold,
             hang_timeout,
+            core,
             argv,
         } => {
             let parsed_hc = match &heap_check {
@@ -395,6 +408,7 @@ pub async fn handle_session_command(
                 msgq,
                 mem_threshold: parsed_thresh,
                 hang_timeout: Duration::from_secs(hang_timeout.max(1)),
+                core,
             };
             run_server(&id, &opts, &argv, daemon_bin).await
         }
@@ -412,6 +426,7 @@ struct ServeOptions {
     msgq: bool,
     mem_threshold: Option<mpidbg_protocol::MemThresholdWire>,
     hang_timeout: Duration,
+    core: bool,
 }
 
 async fn send_rpc(sock: &Path, cmd: &str) -> Result<RpcResponse> {
@@ -449,20 +464,28 @@ async fn run_server(
     let sock = socket_path(id)?;
     let _ = fs::remove_file(&sock);
 
-    let opts = LaunchOptions {
-        heap: serve.heap,
-        heap_check: serve.heap_check.clone(),
-        heap_suppressions: serve.heap_suppressions.clone(),
-        heap_custom_alloc: serve.heap_custom_alloc.clone(),
-        gpu_memcheck: serve.gpu_memcheck.clone(),
-        sanitizers: serve.sanitizers,
-        msgq: serve.msgq,
-        mem_threshold: serve.mem_threshold.clone(),
-        ..Default::default()
-    };
-    let sess =
+    let sess = if serve.core {
+        if argv.len() < 2 {
+            bail!("--core requires <executable> <core-or-dir>...");
+        }
+        let exe = PathBuf::from(&argv[0]);
+        let cores: Vec<PathBuf> = argv[1..].iter().map(PathBuf::from).collect();
+        SessionController::open_core_files(&exe, &cores, daemon_bin, TreeConfig::default()).await?
+    } else {
+        let opts = LaunchOptions {
+            heap: serve.heap,
+            heap_check: serve.heap_check.clone(),
+            heap_suppressions: serve.heap_suppressions.clone(),
+            heap_custom_alloc: serve.heap_custom_alloc.clone(),
+            gpu_memcheck: serve.gpu_memcheck.clone(),
+            sanitizers: serve.sanitizers,
+            msgq: serve.msgq,
+            mem_threshold: serve.mem_threshold.clone(),
+            ..Default::default()
+        };
         SessionController::launch_wrapped_with(argv, daemon_bin, &[], TreeConfig::default(), opts)
-            .await?;
+            .await?
+    };
     let mut engine =
         CommandEngine::new(Some(Arc::new(sess))).with_daemon_binary(daemon_bin.to_path_buf());
     // A hung job must not wedge the session (`WI-059`): `continue` returns the hang summary.

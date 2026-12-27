@@ -45,9 +45,15 @@ pub enum Action {
     Watch,
     /// Open the Memory / Heap overlay (`heap`, `heap sites`, `heap gpu`).
     HeapView,
+    /// Open the interactive Breakpoints & Watchpoints overlay (`B` / `F7`).
+    BreakpointsView,
+    /// Open the Disassembly overlay (`D`).
+    DisassemblyView,
+    /// Open the cross-rank Registers overlay (`R`).
+    RegistersView,
 }
 
-pub const ALL_ACTIONS: [Action; 17] = [
+pub const ALL_ACTIONS: [Action; 20] = [
     Action::Continue,
     Action::Interrupt,
     Action::Next,
@@ -56,6 +62,9 @@ pub const ALL_ACTIONS: [Action; 17] = [
     Action::RunToCursor,
     Action::MsgQueues,
     Action::HeapView,
+    Action::BreakpointsView,
+    Action::DisassemblyView,
+    Action::RegistersView,
     Action::PaneNext,
     Action::PanePrev,
     Action::Command,
@@ -87,6 +96,9 @@ impl Action {
             Action::PtrInfo => "ptrinfo",
             Action::Watch => "watch",
             Action::HeapView => "heap",
+            Action::BreakpointsView => "breakpoints",
+            Action::DisassemblyView => "disas",
+            Action::RegistersView => "regs",
         }
     }
 
@@ -117,6 +129,9 @@ impl Action {
             Action::PtrInfo => "PtrInfo",
             Action::Watch => "Watch",
             Action::HeapView => "Heap",
+            Action::BreakpointsView => "Breaks",
+            Action::DisassemblyView => "Disas",
+            Action::RegistersView => "Regs",
         }
     }
 }
@@ -239,6 +254,9 @@ impl Default for KeyMap {
             (Action::RunToCursor, &["r", "F4"]),
             (Action::MsgQueues, &["m", "F8"]),
             (Action::HeapView, &["H", "F9"]),
+            (Action::BreakpointsView, &["B", "F7"]),
+            (Action::DisassemblyView, &["D"]),
+            (Action::RegistersView, &["R"]),
             (Action::PaneNext, &["tab"]),
             (Action::PanePrev, &["backtab"]),
             (Action::Command, &[":"]),

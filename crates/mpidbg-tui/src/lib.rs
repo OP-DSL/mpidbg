@@ -92,6 +92,8 @@ pub fn refresh_plan_for(line: &str) -> RefreshPlan {
             jump_to_stop: true,
             msgq: false,
             heap_overlay: false,
+            disas: false,
+            regs: false,
         },
         DebugCommand::StackTree { .. } => RefreshPlan {
             stack_tree: true,
@@ -99,6 +101,8 @@ pub fn refresh_plan_for(line: &str) -> RefreshPlan {
             jump_to_stop: false,
             msgq: false,
             heap_overlay: false,
+            disas: false,
+            regs: false,
         },
         DebugCommand::Locals
         | DebugCommand::Assign { .. }
@@ -109,6 +113,8 @@ pub fn refresh_plan_for(line: &str) -> RefreshPlan {
             jump_to_stop: false,
             msgq: false,
             heap_overlay: false,
+            disas: false,
+            regs: false,
         },
         _ => RefreshPlan::LIGHT,
     }
@@ -352,7 +358,15 @@ pub async fn run_tui(engine: CommandEngine) -> Result<()> {
                         disp.exec(
                             &mut state,
                             format!("focus {expr}"),
-                            Some(RefreshPlan { stack_tree: false, locals: true, jump_to_stop: false, msgq: false, heap_overlay: false }),
+                            Some(RefreshPlan {
+                                stack_tree: false,
+                                locals: true,
+                                jump_to_stop: false,
+                                msgq: false,
+                                heap_overlay: false,
+                                disas: false,
+                                regs: false,
+                            }),
                         );
                     }
                     UiAction::ShowMessageQueues => {
@@ -362,6 +376,14 @@ pub async fn run_tui(engine: CommandEngine) -> Result<()> {
                     UiAction::ShowHeapView => {
                         state.push_console_output("H/F9: collecting heap/site/GPU memory summary...");
                         disp.refresh(&mut state, RefreshPlan::HEAP_OVERLAY);
+                    }
+                    UiAction::ShowDisassembly => {
+                        state.push_console_output("D: disassembling instructions around $pc...");
+                        disp.refresh(&mut state, RefreshPlan::DISAS);
+                    }
+                    UiAction::ShowRegisters => {
+                        state.push_console_output("R: collecting cross-rank registers...");
+                        disp.refresh(&mut state, RefreshPlan::REGS);
                     }
                     UiAction::ToggleBreakpoint { file, line } => {
                         let cmd = state.breakpoint_toggle_command(&file, line);

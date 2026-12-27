@@ -5,10 +5,10 @@
 use bytes::BytesMut;
 use mpidbg_core::EquivalenceAggregator;
 use mpidbg_protocol::{
-    constant_time_eq, derive_overlay_session_keys, generate_auth_token, overlay_client_tag,
-    overlay_server_tag, AggregatedPayload, DownstreamCmd, MpidbgFrameCodec, ProtocolError, RankSet,
-    RequestId, WireMessage, OVERLAY_CLIENT_AUTH_LEN, OVERLAY_CLIENT_HELLO_LEN,
-    OVERLAY_HANDSHAKE_MAGIC, OVERLAY_SERVER_HELLO_LEN, PROTOCOL_VERSION,
+    constant_time_eq, derive_overlay_session_secrets, generate_auth_token, overlay_client_tag,
+    overlay_server_tag, AggregatedPayload, DownstreamCmd, MpidbgFrameCodec, OverlayCipherMode,
+    ProtocolError, RankSet, RequestId, WireMessage, OVERLAY_CLIENT_AUTH_LEN,
+    OVERLAY_CLIENT_HELLO_LEN, OVERLAY_HANDSHAKE_MAGIC, OVERLAY_SERVER_HELLO_LEN, PROTOCOL_VERSION,
 };
 use std::collections::HashMap;
 use std::future::Future;
@@ -74,13 +74,61 @@ async fn read_wire_msg(
     }
 }
 
-/// Server side of the 3-flight mutual HMAC-SHA256 overlay handshake (`WI-101`).
-/// Reads at most 76 bytes total before authentication succeeds (never decodes a 64 MiB frame from
-/// an unauthenticated peer) and proves coordinator/router identity before the client responds.
+fn build_overlay_codecs(
+    is_server: bool,
+    mode: OverlayCipherMode,
+    auth_token: &[u8; 32],
+    client_nonce: &[u8; 32],
+    server_nonce: &[u8; 32],
+) -> (MpidbgFrameCodec, MpidbgFrameCodec) {
+    let secrets = derive_overlay_session_secrets(auth_token, mode, client_nonce, server_nonce);
+    let (tx_key, tx_iv, rx_key, rx_iv) = if is_server {
+        (
+            secrets.s2c_key,
+            secrets.s2c_iv,
+            secrets.c2s_key,
+            secrets.c2s_iv,
+        )
+    } else {
+        (
+            secrets.c2s_key,
+            secrets.c2s_iv,
+            secrets.s2c_key,
+            secrets.s2c_iv,
+        )
+    };
+    let make = || match mode {
+        OverlayCipherMode::AeadChaCha20Poly1305 => {
+            MpidbgFrameCodec::encrypted(tx_key, tx_iv, rx_key, rx_iv)
+        }
+        OverlayCipherMode::HmacSha256Only => MpidbgFrameCodec::authenticated(tx_key, rx_key),
+    };
+    (make(), make())
+}
+
+/// Server side of the 3-flight mutual HMAC-SHA256 overlay handshake (`WI-101`, `WI-118`).
+/// Reads at most 77 bytes total before authentication succeeds (never decodes a 64 MiB frame from
+/// an unauthenticated peer), authenticates the negotiated cipher mode, and proves
+/// coordinator/router identity before the client responds.
 async fn overlay_server_handshake(
     reader: &mut OwnedReadHalf,
     writer: &mut OwnedWriteHalf,
     expected_token: &[u8; 32],
+) -> anyhow::Result<(MpidbgFrameCodec, MpidbgFrameCodec)> {
+    overlay_server_handshake_with_mode(
+        reader,
+        writer,
+        expected_token,
+        OverlayCipherMode::from_env(),
+    )
+    .await
+}
+
+async fn overlay_server_handshake_with_mode(
+    reader: &mut OwnedReadHalf,
+    writer: &mut OwnedWriteHalf,
+    expected_token: &[u8; 32],
+    expected_mode: OverlayCipherMode,
 ) -> anyhow::Result<(MpidbgFrameCodec, MpidbgFrameCodec)> {
     let mut hello = [0u8; OVERLAY_CLIENT_HELLO_LEN];
     timeout(HANDSHAKE_TIMEOUT, reader.read_exact(&mut hello))
@@ -97,11 +145,19 @@ async fn overlay_server_handshake(
     }
     let mut client_nonce = [0u8; 32];
     client_nonce.copy_from_slice(&hello[12..44]);
+    let client_mode = OverlayCipherMode::from_u8(hello[44])
+        .ok_or_else(|| anyhow::anyhow!("unknown overlay cipher mode {}", hello[44]))?;
+    if client_mode != expected_mode {
+        anyhow::bail!(
+            "overlay cipher mode mismatch: peer requested {client_mode:?}, expected {expected_mode:?} (check MPIDBG_OVERLAY_ENCRYPT)"
+        );
+    }
 
     let server_nonce = generate_auth_token()?;
     let srv_tag = overlay_server_tag(
         expected_token,
         PROTOCOL_VERSION,
+        expected_mode,
         &client_nonce,
         &server_nonce,
     );
@@ -122,6 +178,7 @@ async fn overlay_server_handshake(
     let expected_cli = overlay_client_tag(
         expected_token,
         PROTOCOL_VERSION,
+        expected_mode,
         &client_nonce,
         &server_nonce,
     );
@@ -129,26 +186,40 @@ async fn overlay_server_handshake(
         anyhow::bail!("overlay client HMAC verification failed");
     }
 
-    let (c2s_key, s2c_key) =
-        derive_overlay_session_keys(expected_token, &client_nonce, &server_nonce);
-    let tx_codec = MpidbgFrameCodec::authenticated(s2c_key, c2s_key);
-    let rx_codec = MpidbgFrameCodec::authenticated(s2c_key, c2s_key);
-    Ok((tx_codec, rx_codec))
+    Ok(build_overlay_codecs(
+        true,
+        expected_mode,
+        expected_token,
+        &client_nonce,
+        &server_nonce,
+    ))
 }
 
-/// Client side of the 3-flight mutual HMAC-SHA256 overlay handshake (`WI-101`).
-/// Verifies the coordinator/parent router's HMAC tag BEFORE sending the client's proof or any
-/// `WireMessage`, so a daemon never leaks proof or metadata to a rogue listener.
+/// Client side of the 3-flight mutual HMAC-SHA256 overlay handshake (`WI-101`, `WI-118`).
+/// Verifies the coordinator/parent router's HMAC tag (covering the negotiated cipher mode) BEFORE
+/// sending the client's proof or any `WireMessage`, so a daemon never leaks proof or metadata to a
+/// rogue listener.
 async fn overlay_client_handshake(
     reader: &mut OwnedReadHalf,
     writer: &mut OwnedWriteHalf,
     auth_token: &[u8; 32],
+) -> anyhow::Result<(MpidbgFrameCodec, MpidbgFrameCodec)> {
+    overlay_client_handshake_with_mode(reader, writer, auth_token, OverlayCipherMode::from_env())
+        .await
+}
+
+async fn overlay_client_handshake_with_mode(
+    reader: &mut OwnedReadHalf,
+    writer: &mut OwnedWriteHalf,
+    auth_token: &[u8; 32],
+    mode: OverlayCipherMode,
 ) -> anyhow::Result<(MpidbgFrameCodec, MpidbgFrameCodec)> {
     let client_nonce = generate_auth_token()?;
     let mut hello = [0u8; OVERLAY_CLIENT_HELLO_LEN];
     hello[..8].copy_from_slice(&OVERLAY_HANDSHAKE_MAGIC);
     hello[8..12].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
     hello[12..44].copy_from_slice(&client_nonce);
+    hello[44] = mode.as_u8();
     timeout(HANDSHAKE_TIMEOUT, async {
         writer.write_all(&hello).await?;
         writer.flush().await
@@ -165,15 +236,26 @@ async fn overlay_client_handshake(
     server_nonce.copy_from_slice(&srv_hello[..32]);
     server_tag.copy_from_slice(&srv_hello[32..64]);
 
-    let expected_srv =
-        overlay_server_tag(auth_token, PROTOCOL_VERSION, &client_nonce, &server_nonce);
+    let expected_srv = overlay_server_tag(
+        auth_token,
+        PROTOCOL_VERSION,
+        mode,
+        &client_nonce,
+        &server_nonce,
+    );
     if !constant_time_eq(&server_tag, &expected_srv) {
         anyhow::bail!(
             "overlay peer failed coordinator/router authentication (invalid server HMAC)"
         );
     }
 
-    let cli_tag = overlay_client_tag(auth_token, PROTOCOL_VERSION, &client_nonce, &server_nonce);
+    let cli_tag = overlay_client_tag(
+        auth_token,
+        PROTOCOL_VERSION,
+        mode,
+        &client_nonce,
+        &server_nonce,
+    );
     timeout(HANDSHAKE_TIMEOUT, async {
         writer.write_all(&cli_tag).await?;
         writer.flush().await
@@ -181,10 +263,13 @@ async fn overlay_client_handshake(
     .await
     .map_err(|_| anyhow::anyhow!("overlay handshake timed out writing client auth"))??;
 
-    let (c2s_key, s2c_key) = derive_overlay_session_keys(auth_token, &client_nonce, &server_nonce);
-    let tx_codec = MpidbgFrameCodec::authenticated(c2s_key, s2c_key);
-    let rx_codec = MpidbgFrameCodec::authenticated(c2s_key, s2c_key);
-    Ok((tx_codec, rx_codec))
+    Ok(build_overlay_codecs(
+        false,
+        mode,
+        auth_token,
+        &client_nonce,
+        &server_nonce,
+    ))
 }
 
 fn spawn_writer_loop(
@@ -1364,5 +1449,111 @@ mod tests {
             !saw_client_auth_rx.await.unwrap_or(true),
             "daemon must close connection WITHOUT sending client proof after bad server MAC"
         );
+    }
+
+    #[tokio::test]
+    async fn wi118_handshake_modes_and_version_or_mode_mismatch() {
+        let token = generate_auth_token().unwrap();
+        for mode in [
+            OverlayCipherMode::AeadChaCha20Poly1305,
+            OverlayCipherMode::HmacSha256Only,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (mut rd, mut wr) = stream.into_split();
+                let (mut tx, mut rx) =
+                    overlay_server_handshake_with_mode(&mut rd, &mut wr, &token, mode)
+                        .await
+                        .unwrap();
+                let mut rx_buf = BytesMut::new();
+                let mut tx_buf = BytesMut::new();
+                let got = read_wire_msg(&mut rd, &mut rx, &mut rx_buf).await.unwrap();
+                assert_eq!(got, Some(WireMessage::Heartbeat { seq: 42 }));
+                write_wire_msg(
+                    &mut wr,
+                    &mut tx,
+                    &mut tx_buf,
+                    WireMessage::Heartbeat { seq: 43 },
+                )
+                .await
+                .unwrap();
+            });
+            let cli_stream = TcpStream::connect(addr).await.unwrap();
+            let (mut rd, mut wr) = cli_stream.into_split();
+            let (mut tx, mut rx) =
+                overlay_client_handshake_with_mode(&mut rd, &mut wr, &token, mode)
+                    .await
+                    .unwrap();
+            let mut tx_buf = BytesMut::new();
+            let mut rx_buf = BytesMut::new();
+            write_wire_msg(
+                &mut wr,
+                &mut tx,
+                &mut tx_buf,
+                WireMessage::Heartbeat { seq: 42 },
+            )
+            .await
+            .unwrap();
+            let reply = read_wire_msg(&mut rd, &mut rx, &mut rx_buf).await.unwrap();
+            assert_eq!(reply, Some(WireMessage::Heartbeat { seq: 43 }));
+            srv.await.unwrap();
+        }
+
+        // Cipher mode mismatch (downgrade / misconfiguration) is rejected.
+        for (srv_mode, cli_mode) in [
+            (
+                OverlayCipherMode::AeadChaCha20Poly1305,
+                OverlayCipherMode::HmacSha256Only,
+            ),
+            (
+                OverlayCipherMode::HmacSha256Only,
+                OverlayCipherMode::AeadChaCha20Poly1305,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (mut rd, mut wr) = stream.into_split();
+                overlay_server_handshake_with_mode(&mut rd, &mut wr, &token, srv_mode).await
+            });
+            let cli_stream = TcpStream::connect(addr).await.unwrap();
+            let (mut rd, mut wr) = cli_stream.into_split();
+            let cli_res =
+                overlay_client_handshake_with_mode(&mut rd, &mut wr, &token, cli_mode).await;
+            let srv_err = srv.await.unwrap().unwrap_err().to_string();
+            assert!(
+                srv_err.contains("overlay cipher mode mismatch"),
+                "{srv_err}"
+            );
+            assert!(cli_res.is_err());
+        }
+
+        // Protocol version mismatch is rejected cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (mut rd, mut wr) = stream.into_split();
+            overlay_server_handshake_with_mode(
+                &mut rd,
+                &mut wr,
+                &token,
+                OverlayCipherMode::AeadChaCha20Poly1305,
+            )
+            .await
+        });
+        let cli_stream = TcpStream::connect(addr).await.unwrap();
+        let (_rd, mut wr) = cli_stream.into_split();
+        let mut stale_hello = [0u8; OVERLAY_CLIENT_HELLO_LEN];
+        stale_hello[..8].copy_from_slice(&OVERLAY_HANDSHAKE_MAGIC);
+        stale_hello[8..12].copy_from_slice(&(PROTOCOL_VERSION - 1).to_be_bytes());
+        stale_hello[44] = OverlayCipherMode::AeadChaCha20Poly1305.as_u8();
+        wr.write_all(&stale_hello).await.unwrap();
+        wr.flush().await.unwrap();
+        let err = srv.await.unwrap().unwrap_err().to_string();
+        assert!(err.contains("overlay protocol version mismatch"), "{err}");
     }
 }

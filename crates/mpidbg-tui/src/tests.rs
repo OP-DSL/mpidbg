@@ -119,6 +119,8 @@ fn synthetic_snapshot(world: u32) -> SessionSnapshot {
         heap: None,
         msgq: None,
         heap_overlay: None,
+        disas_overlay: None,
+        regs_overlay: None,
         gpu: Vec::new(),
     }
 }
@@ -960,4 +962,103 @@ fn run_to_cursor_ptrinfo_watch_and_heap_overlay() {
     );
     assert_eq!(st.handle_key_event(key(KeyCode::Esc)), UiAction::None);
     assert!(st.heap_overlay_view.is_none());
+}
+
+#[test]
+fn breakpoints_disas_and_regs_overlays_interact_and_render() {
+    use mpidbg_protocol::{BreakKind, BreakSpec, WatchAccess};
+
+    let mut st = loaded_state(4);
+    let mut snap = synthetic_snapshot(4);
+    snap.breakpoints = vec![
+        BreakSpec {
+            id: 1,
+            location: "/src/solver.c:25".into(),
+            condition: Some("rank == 1".into()),
+            temporary: false,
+            kind: BreakKind::Stop,
+        },
+        BreakSpec {
+            id: 2,
+            location: "resid".into(),
+            condition: None,
+            temporary: false,
+            kind: BreakKind::Watch {
+                access: WatchAccess::Write,
+            },
+        },
+    ];
+    st.apply_snapshot(snap, false);
+
+    // Breakpoints overlay: open with B, navigate with j, delete with d, jump with Enter, add with a.
+    assert_eq!(
+        st.handle_key_event(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT)),
+        UiAction::None
+    );
+    assert!(st.breakpoints_overlay.is_some());
+    let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+    let text = full_text(&render(&mut term, &mut st));
+    assert!(text.contains("Breakpoints & Watchpoints"), "{text}");
+    assert!(text.contains("/src/solver.c:25"), "{text}");
+    assert!(text.contains("watch"), "{text}");
+    assert!(text.contains("if rank == 1"), "{text}");
+
+    st.handle_key_event(key(KeyCode::Char('j')));
+    assert_eq!(
+        st.handle_key_event(key(KeyCode::Char('d'))),
+        UiAction::ExecuteCommand("delete 2".into())
+    );
+    st.handle_key_event(key(KeyCode::Char('k')));
+    assert_eq!(st.handle_key_event(key(KeyCode::Enter)), UiAction::None);
+    assert!(st.breakpoints_overlay.is_none());
+    assert_eq!(st.active_pane, ActivePane::Source);
+    assert_eq!(st.cursor_line, 25);
+
+    // Reopen and press `a` to prefill `:break `.
+    st.handle_key_event(key(KeyCode::F(7)));
+    st.handle_key_event(key(KeyCode::Char('a')));
+    assert!(st.breakpoints_overlay.is_none());
+    assert_eq!(st.input_mode, InputMode::CommandInput);
+    assert_eq!(st.cmd_input, "break ");
+    st.handle_key_event(key(KeyCode::Esc));
+
+    // Disassembly overlay: open with D, render, refresh with r, close with Esc.
+    assert_eq!(
+        st.handle_key_event(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT)),
+        UiAction::ShowDisassembly
+    );
+    st.disas_overlay_view = Some(crate::snapshot::DisasOverlayView {
+        lines: vec!["[0-3]:".into(), "  => 0x401000 <main+4>: nop".into()],
+    });
+    let dtext = full_text(&render(&mut term, &mut st));
+    assert!(dtext.contains("Disassembly around $pc"), "{dtext}");
+    assert!(dtext.contains("=> 0x401000 <main+4>: nop"), "{dtext}");
+    assert_eq!(
+        st.handle_key_event(key(KeyCode::Char('r'))),
+        UiAction::ShowDisassembly
+    );
+    assert_eq!(st.handle_key_event(key(KeyCode::Esc)), UiAction::None);
+    assert!(st.disas_overlay_view.is_none());
+
+    // Registers overlay: open with R, render, refresh with r, close with Esc.
+    assert_eq!(
+        st.handle_key_event(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT)),
+        UiAction::ShowRegisters
+    );
+    st.regs_overlay_view = Some(crate::snapshot::RegsOverlayView {
+        lines: vec![
+            "  rax      (differs):".into(),
+            "    [0]: 0x0 0".into(),
+            "    [1]: 0x1 1".into(),
+        ],
+    });
+    let rtext = full_text(&render(&mut term, &mut st));
+    assert!(rtext.contains("Registers (cross-rank)"), "{rtext}");
+    assert!(rtext.contains("rax      (differs):"), "{rtext}");
+    assert_eq!(
+        st.handle_key_event(key(KeyCode::Char('r'))),
+        UiAction::ShowRegisters
+    );
+    assert_eq!(st.handle_key_event(key(KeyCode::Esc)), UiAction::None);
+    assert!(st.regs_overlay_view.is_none());
 }

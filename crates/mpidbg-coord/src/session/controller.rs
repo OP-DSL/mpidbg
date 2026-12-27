@@ -1295,6 +1295,34 @@ impl SessionController {
             .await
     }
 
+    /// Disassembles `count` instructions starting at `$pc` across `target`.
+    pub async fn disassemble(
+        &self,
+        target: &RankSet,
+        count: u32,
+    ) -> Vec<(RankSet, AggregatedPayload)> {
+        let active_target = target - &self.exited_ranks();
+        self.coord
+            .execute(
+                &active_target,
+                self.thread_wrap(DownstreamCmd::Disassemble { count }),
+                Duration::from_secs(10),
+            )
+            .await
+    }
+
+    /// Reads general-purpose registers across `target`.
+    pub async fn read_registers(&self, target: &RankSet) -> Vec<(RankSet, AggregatedPayload)> {
+        let active_target = target - &self.exited_ranks();
+        self.coord
+            .execute(
+                &active_target,
+                self.thread_wrap(DownstreamCmd::ReadRegisters),
+                Duration::from_secs(10),
+            )
+            .await
+    }
+
     /// Values of the program's integer-like globals on `target` (`WI-074`), as `LocalsList`
     /// buckets. The first call on a node parses the executable's DWARF, hence the longer timeout.
     pub async fn fetch_globals(&self, target: &RankSet) -> Vec<(RankSet, AggregatedPayload)> {

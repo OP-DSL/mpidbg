@@ -612,19 +612,48 @@ impl CommandEngine {
                 use mpidbg_core::array::{self, ArraySpec, View};
                 let sess = self.require_session()?.clone();
                 let spec = ArraySpec::parse(&args).map_err(|e| anyhow::anyhow!(e))?;
-                let g = match fetch_global(&sess, &spec).await? {
+                let mut g = match fetch_global(&sess, &spec).await? {
                     Ok(g) => g,
                     Err(text) => return Ok(CommandOutcome::Output(text)),
                 };
+                if let Some(ref sub) = spec.sub {
+                    g = g.subslice(sub).map_err(|e| anyhow::anyhow!(e))?;
+                }
+                let mut display_spec = spec.clone();
+                let mut diff_summary = None;
+                if let Some(ref diff_expr) = spec.diff {
+                    let mut spec2 = spec.clone();
+                    spec2.expr = diff_expr.clone();
+                    let mut g2 = match fetch_global(&sess, &spec2).await? {
+                        Ok(g2) => g2,
+                        Err(text) => return Ok(CommandOutcome::Output(text)),
+                    };
+                    if let Some(ref sub) = spec.sub {
+                        g2 = g2.subslice(sub).map_err(|e| anyhow::anyhow!(e))?;
+                    }
+                    let (dg, ds) = g.diff(&g2).map_err(|e| anyhow::anyhow!(e))?;
+                    g = dg;
+                    display_spec.expr = format!("{} - {diff_expr}", spec.expr);
+                    let idx_s = ds
+                        .max_abs_idx
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    diff_summary = Some(format!(
+                        "diff ({} - {diff_expr}): max_abs={:.6} at ({idx_s}) l2={:.6} nonzero={}\n",
+                        spec.expr, ds.max_abs, ds.l2_norm, ds.nonzero
+                    ));
+                }
                 let mut out = String::new();
                 match spec.view {
-                    View::Heat => out.push_str(&array::render_heatmap(&g, &spec, 40, 100)),
-                    View::Table => out.push_str(&array::render_table(&g, &spec, 40, 12)),
+                    View::Heat => out.push_str(&array::render_heatmap(&g, &display_spec, 40, 100)),
+                    View::Table => out.push_str(&array::render_table(&g, &display_spec, 40, 12)),
                     View::Stats => {
                         let st = g.stats(spec.filter.as_ref());
                         out.push_str(&format!(
                             "{} global {}: min {} max {} mean {:.6} NaN {} Inf {}{}\n",
-                            spec.expr,
+                            display_spec.expr,
                             g.shape
                                 .iter()
                                 .map(|d| d.to_string())
@@ -646,6 +675,9 @@ impl CommandEngine {
                             },
                         ));
                     }
+                }
+                if let Some(ds_line) = diff_summary {
+                    out.push_str(&ds_line);
                 }
                 if let Some(f) = &spec.filter {
                     let hits = g.matching(f, 20);
@@ -1184,6 +1216,21 @@ impl CommandEngine {
                 let buckets = sess.read_arrays(&target, &expr, total_bytes).await;
                 Ok(CommandOutcome::Output(format_examined_buckets(
                     &expr, count, format, unit, buckets,
+                )))
+            }
+            DebugCommand::Disassemble { count } => {
+                let sess = self.require_session()?.clone();
+                let target = self.resolve_target(&sess, scoped.scope_pset.as_deref())?;
+                let buckets = sess.disassemble(&target, count).await;
+                Ok(CommandOutcome::Output(format_disassembly_buckets(buckets)))
+            }
+            DebugCommand::Registers { filter } => {
+                let sess = self.require_session()?.clone();
+                let target = self.resolve_target(&sess, scoped.scope_pset.as_deref())?;
+                let buckets = sess.read_registers(&target).await;
+                Ok(CommandOutcome::Output(format_registers_buckets(
+                    buckets,
+                    filter.as_deref(),
                 )))
             }
             DebugCommand::Stats { ref expr } | DebugCommand::Outliers { ref expr } => {

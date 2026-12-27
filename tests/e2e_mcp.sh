@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end stdio integration test for WI-091 (`mpidbg mcp` JSON-RPC 2.0 server).
 # Drives `mpidbg mcp` over stdin/stdout through:
-#   1. `initialize` + `tools/list` (verifies all 7 typed tools + schemas)
+#   1. `initialize` + `tools/list` (verifies all 8 typed tools + schemas)
 #   2. `triage_run` on a real 2-rank MPI deadlock (`deadlock_p2p --pair`)
 #   3. `triage_run` on a real 2-rank MPI crash (`rank_segfault`)
 #   4. Persistent session flow: `session_start` -> `session_exec continue` ->
@@ -70,12 +70,39 @@ try:
 
     tl = rpc("tools/list")
     names = [t["name"] for t in tl["tools"]]
-    assert names == ["triage_run", "session_start", "session_exec", "session_status", "session_stop", "why_diverged", "deadlock"], names
+    assert names == ["triage_run", "triage_core", "session_start", "session_exec", "session_status", "session_stop", "why_diverged", "deadlock"], names
     for t in tl["tools"]:
         assert t["outputSchema"]["type"] == "object", t
         assert t["outputSchema"]["properties"], t
         assert t["outputSchema"]["required"], t
-    print("  ok: 7 typed MCP tools registered with outputSchema")
+    print("  ok: 8 typed MCP tools registered with outputSchema")
+
+    print("=== 1b. MCP triage_core on a generated ELF core dump")
+    import tempfile, pathlib
+    with tempfile.TemporaryDirectory(prefix="mpidbg-mcp-core-") as cdir:
+        csrc = pathlib.Path(cdir) / "core_crash.c"
+        cexe = pathlib.Path(cdir) / "core_crash"
+        ccore = pathlib.Path(cdir) / "core.0"
+        csrc.write_text(
+            "__attribute__((noinline)) static void mcp_core_crash(void) { volatile int *p = 0; *p = 1; }\n"
+            "int main(void) { mcp_core_crash(); return 0; }\n"
+        )
+        subprocess.check_call([os.environ.get("CC", "cc"), "-g", "-O0", "-fno-omit-frame-pointer", "-o", str(cexe), str(csrc)])
+        subprocess.check_call(
+            ["gdb", "--batch", "-ex", "run", "-ex", f"generate-core-file {ccore}", str(cexe)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        tc = rpc("tools/call", {
+            "name": "triage_core",
+            "arguments": {"exe": str(cexe), "cores": [str(ccore)], "max_time": 40},
+        })
+        assert not tc["isError"], tc
+        tc_sc = tc["structuredContent"]
+        assert tc_sc["schema_version"] == 1, tc_sc
+        assert tc_sc["signal"] == "SIGSEGV", tc_sc
+        assert "mcp_core_crash" in (tc_sc.get("stack_tree") or "") or "mcp_core_crash" in (tc_sc.get("primary_location") or ""), tc_sc
+        print(f"  ok: core triage -> outcome={tc_sc['outcome']}, signal={tc_sc['signal']}, loc={tc_sc['primary_location']}")
 
     print("=== 2. MCP triage_run on 2-rank MPI hang/deadlock")
     dl = rpc("tools/call", {
@@ -162,6 +189,8 @@ try:
     assert bad["isError"], bad
     bad = rpc("tools/call", {"name": "triage_run", "arguments": {"launch_argv": ["true"], "hang_timeout": 0}})
     assert bad["isError"] and "hang_timeout" in json.dumps(bad["structuredContent"]), bad
+    bad = rpc("tools/call", {"name": "triage_core", "arguments": {"exe": "/bin/true", "cores": []}})
+    assert bad["isError"] and "cores" in json.dumps(bad["structuredContent"]), bad
     # an unknown tool is a protocol error (-32602), not a tool result
     req_id += 1
     proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": "nope", "arguments": {}}}) + "\n")
