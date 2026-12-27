@@ -249,10 +249,13 @@ once the rank has a GDB: after a breakpoint, for example). A rank in the middle 
 core CPU E2E suite on native `ubuntu-24.04-arm` runners (single node, 4 KB pages, no Slurm or GPU).
 Set `MPIDBG_FORCE_GDB_STACKS=1` to force the GDB fallback path for testing.
 
-**Fortran.** Programs built with `gfortran` and the Cray compiler have been tried; `nvfortran`, `flang` and
-`ifx` binaries should work through GDB (array sections in `print`/`trace`, module variables) but have not
-been tested. `run --msgq` intercepts the `mpi_x_`, `_f08_`, and Cray `_f08ts_` bindings for `use mpi` /
-`mpif.h` and `use mpi_f08`, tracking point-to-point operations, `MPI_Probe`, `MPI_Sendrecv_replace`,
+**Fortran.** `gfortran`, Cray Fortran, Intel `ifx` (`2024.0.2` with Open MPI `5.0.11` and Intel MPI `2021.11`),
+and NVIDIA `nvfortran` (`23.11-0` with Open MPI `5.0.11` `mpif.h` and NVHPC Open MPI `3.1.5`) have been
+verified across DWARF locals/array inquiries, `run --msgq` (`use mpi` / `mpif.h` and `use mpi_f08`),
+Fortran `ALLOCATE` heap tracking, and the pre-launch 8-byte default `INTEGER` guard (LLVM `flang` has
+not been tested). Known GDB limitation: `nvfortran` pointer-to-section variables (`pview => line(2:4)`)
+are mis-read by GDB 8.2 and 16. `run --msgq` intercepts the `mpi_x_`, `_f08_`, and Cray/Intel `_f08ts_`
+bindings for `use mpi` / `mpif.h` and `use mpi_f08`, tracking point-to-point operations, `MPI_Probe`, `MPI_Sendrecv_replace`,
 collectives (including `MPI_Scan`, `MPI_Exscan`, and `MPI_Reduce_scatter*`), collective MPI-IO (recorded on
 `MPI_COMM_WORLD` when the file's group matches world's), one-sided RMA (including shared and dynamic windows),
 persistent requests, and communicator constructors. Default `INTEGER` must be 4 bytes on 4-byte `MPI_Fint`

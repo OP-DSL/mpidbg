@@ -29,11 +29,12 @@ if [ -z "${FC}" ]; then
 fi
 
 if command -v mpirun >/dev/null 2>&1; then
-    L2="mpirun --oversubscribe -np 2"
-    L4="mpirun --oversubscribe -np 4"
     if mpirun --help 2>&1 | grep -qi "open-mpi\|openmpi\|--mca"; then
         L2="mpirun --mca ras ^slurm --mca plm isolated --oversubscribe -np 2"
         L4="mpirun --mca ras ^slurm --mca plm isolated --oversubscribe -np 4"
+    else
+        L2="mpirun -np 2"
+        L4="mpirun -np 4"
     fi
 else
     L2="srun --overlap --overcommit --cpu-bind=none ${MPIDBG_NESTED_SRUN_1N_EXTRA:-} -N 1 -n 2"
@@ -190,13 +191,16 @@ else
     F08_SKIPPED=1
 fi
 
-echo "=== 13. 8-byte default INTEGER (-fdefault-integer-8 / -s integer64) ABI refusal check"
+echo "=== 13. 8-byte default INTEGER (-fdefault-integer-8 / -s integer64 / -i8 / -integer-size 64) ABI refusal check"
 INT8_FLAG=""
-if "${FC}" -g -O0 -fdefault-integer-8 -o "${W}/fortran_int8_check" tests/mpi_fixtures/fortran_int8_check.f90 2>/dev/null; then
-    INT8_FLAG="-fdefault-integer-8"
-elif "${FC}" -g -O0 -s integer64 -o "${W}/fortran_int8_check" tests/mpi_fixtures/fortran_int8_check.f90 2>/dev/null; then
-    INT8_FLAG="-s integer64"
-fi
+for cand in "-fdefault-integer-8" "-s integer64" "-i8" "-integer-size 64"; do
+    # shellcheck disable=SC2086
+    if "${FC}" -g -O0 ${cand} -o "${W}/fortran_int8_check" tests/mpi_fixtures/fortran_int8_check.f90 2>"${W}/int8_build.err" \
+        && ! grep -qiE "ignoring unknown option|unknown option|unrecognized" "${W}/int8_build.err"; then
+        INT8_FLAG="${cand}"
+        break
+    fi
+done
 if [ -n "${INT8_FLAG}" ]; then
     echo "  (built fortran_int8_check with ${FC} ${INT8_FLAG})"
     if ./target/debug/mpidbg --agent --hang-timeout 5 -o "${W}/int8" \
@@ -209,7 +213,7 @@ if [ -n "${INT8_FLAG}" ]; then
     grep -q "MPI_Fint" "${W}/int8.out" || { cat "${W}/int8.out"; echo "FAIL: refusal message missing 'MPI_Fint'"; exit 1; }
     echo "  (refused cleanly: $(grep '8-byte default INTEGER' "${W}/int8.out" | head -1))"
 else
-    echo "NOTE: ${FC} did not accept -fdefault-integer-8 or -s integer64; skipped int8 refusal check"
+    echo "NOTE: ${FC} did not accept -fdefault-integer-8, -s integer64, -i8, or -integer-size 64; skipped int8 refusal check"
 fi
 
 if [ "${F08_SKIPPED}" = 1 ]; then

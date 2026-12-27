@@ -34,7 +34,8 @@ pub fn symbolize_process_pc(pid: u32, pc: u64, cache: &NodeSymbolCache) -> Optio
     module.symbolize_svma(pc, svma, 0).into_iter().next()
 }
 
-/// Demangles C++ (`_Z...`), Rust (`_R...`), or GFortran module (`__mod_MOD_fn`) symbol names.
+/// Demangles C++ (`_Z...`), Rust (`_R...`), GFortran (`__mod_MOD_fn`), or Intel Fortran
+/// (`mod_mp_fn_`) symbol names.
 pub fn demangle_symbol(raw: &str) -> String {
     // Strip symbol version suffixes such as `@@GLIBC_2.2.5` or `@OMPI_5.0`
     let base = raw.split('@').next().unwrap_or(raw);
@@ -53,6 +54,21 @@ pub fn demangle_symbol(raw: &str) -> String {
     if let Some(rest) = base.strip_prefix("__") {
         if let Some((module_name, proc_name)) = rest.split_once("_MOD_") {
             return format!("{module_name}::{proc_name}");
+        }
+    }
+    // Intel Fortran (`ifx`/`ifort`) module procedure convention: `<module>_mp_<subroutine>_`
+    if let Some(stem) = base.strip_suffix('_') {
+        if !stem.starts_with('_') {
+            if let Some((module_name, proc_name)) = stem.split_once("_mp_") {
+                let valid = |s: &str| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                };
+                if valid(module_name) && valid(proc_name) {
+                    return format!("{module_name}::{proc_name}");
+                }
+            }
         }
     }
     base.to_string()
@@ -118,8 +134,14 @@ fn producer_has_fortran_int8_flag(producer: &str) -> Option<&'static str> {
             "-fdefault-integer-8" => return Some("-fdefault-integer-8"),
             "-finteger-4-integer-8" => return Some("-finteger-4-integer-8"),
             "-i8" => return Some("-i8"),
+            "-integer-size:64" => return Some("-integer-size:64"),
             "-default64" => return Some("-default64"),
             "-Minteger8" => return Some("-Minteger8"),
+            "-integer-size" => {
+                if tokens.get(i + 1) == Some(&"64") {
+                    return Some("-integer-size 64");
+                }
+            }
             "-s" => {
                 if let Some(&next) = tokens.get(i + 1) {
                     if next == "integer64" {
@@ -136,6 +158,105 @@ fn producer_has_fortran_int8_flag(producer: &str) -> Option<&'static str> {
     None
 }
 
+fn is_fortran_mpi_sym(name: &str) -> bool {
+    let base = name.split('@').next().unwrap_or(name);
+    (base.starts_with("mpi_") || base.starts_with("pmpi_")) && base.ends_with('_')
+}
+
+/// Virtual addresses of Fortran MPI functions and their x86_64 PLT stubs, used when a compiler
+/// (notably `nvfortran` with `include 'mpif.h'`) strips all `mpif.h` DIEs from `.debug_info`.
+fn fortran_mpi_call_targets(obj: &object::File<'_>) -> std::collections::HashSet<u64> {
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
+    let mut targets = std::collections::HashSet::new();
+    let mut mpi_got_slots = std::collections::HashSet::new();
+
+    for sym in obj.symbols() {
+        if sym.address() != 0 && sym.name().ok().is_some_and(is_fortran_mpi_sym) {
+            targets.insert(sym.address());
+        }
+    }
+    // `dynamic_relocations()` yields `SymbolIndex` values indexing `.dynsym`, not `.symtab`.
+    let mpi_dyn_sym_indices: std::collections::HashSet<object::SymbolIndex> = obj
+        .dynamic_symbols()
+        .filter(|sym| sym.name().ok().is_some_and(is_fortran_mpi_sym))
+        .map(|sym| sym.index())
+        .collect();
+    if let Some(dyn_rels) = obj.dynamic_relocations() {
+        for (offset, rel) in dyn_rels {
+            if let RelocationTarget::Symbol(idx) = rel.target() {
+                if mpi_dyn_sym_indices.contains(&idx) {
+                    mpi_got_slots.insert(offset);
+                }
+            }
+        }
+    }
+    if !mpi_got_slots.is_empty() && obj.architecture() == object::Architecture::X86_64 {
+        for plt_name in [".plt", ".plt.sec"] {
+            let Some(plt) = obj.section_by_name(plt_name) else {
+                continue;
+            };
+            let Ok(bytes) = plt.data() else {
+                continue;
+            };
+            let base = plt.address();
+            for off in 0..bytes.len().saturating_sub(5) {
+                if bytes[off] == 0xff && bytes[off + 1] == 0x25 {
+                    let disp =
+                        i32::from_le_bytes(bytes[off + 2..off + 6].try_into().unwrap()) as i64;
+                    let insn_va = base + off as u64;
+                    let got_va = (insn_va as i64).wrapping_add(6).wrapping_add(disp) as u64;
+                    if mpi_got_slots.contains(&got_va) {
+                        targets.insert(insn_va);
+                        if off >= 4 && bytes[off - 4..off] == [0xf3, 0x0f, 0x1e, 0xfa] {
+                            targets.insert(insn_va - 4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
+fn cu_calls_address(
+    obj: &object::File<'_>,
+    low_pc: u64,
+    high_pc: u64,
+    targets: &std::collections::HashSet<u64>,
+) -> bool {
+    use object::{Object, ObjectSection};
+    if targets.is_empty() || high_pc <= low_pc || obj.architecture() != object::Architecture::X86_64
+    {
+        return false;
+    }
+    let Some(text) = obj.section_by_name(".text") else {
+        return false;
+    };
+    let text_start = text.address();
+    let Ok(data) = text.data() else {
+        return false;
+    };
+    let text_end = text_start.saturating_add(data.len() as u64);
+    let start = low_pc.max(text_start);
+    let end = high_pc.min(text_end);
+    if end <= start + 4 {
+        return false;
+    }
+    let slice_start = (start - text_start) as usize;
+    let slice_end = (end - text_start) as usize;
+    for off in slice_start..slice_end.saturating_sub(4) {
+        if data[off] == 0xe8 {
+            let disp = i32::from_le_bytes(data[off + 1..off + 5].try_into().unwrap()) as i64;
+            let insn_va = text_start + off as u64;
+            let dest = (insn_va as i64).wrapping_add(5).wrapping_add(disp) as u64;
+            if targets.contains(&dest) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns `Some(reason)` when `path` is a Fortran MPI ELF executable that appears to have been
 /// compiled with an 8-byte default `INTEGER` (e.g. `-fdefault-integer-8`, `-i8`, `-s integer64`),
 /// or `None` otherwise (`WI-099`).
@@ -148,15 +269,14 @@ pub fn detect_fortran_default_integer8(path: &Path) -> Option<String> {
     let obj = object::File::parse(&*data).ok()?;
 
     // Only inspect binaries that reference Fortran MPI symbols.
-    let has_fortran_mpi = obj.dynamic_symbols().chain(obj.symbols()).any(|sym| {
-        sym.name().ok().is_some_and(|n| {
-            let base = n.split('@').next().unwrap_or(n);
-            (base.starts_with("mpi_") || base.starts_with("pmpi_")) && base.ends_with('_')
-        })
-    });
+    let has_fortran_mpi = obj
+        .dynamic_symbols()
+        .chain(obj.symbols())
+        .any(|sym| sym.name().ok().is_some_and(is_fortran_mpi_sym));
     if !has_fortran_mpi {
         return None;
     }
+    let mpi_call_targets = fortran_mpi_call_targets(&obj);
 
     let dwarf = crate::dwarf_types::load_dwarf(&obj).ok()?;
 
@@ -198,6 +318,15 @@ pub fn detect_fortran_default_integer8(path: &Path) -> Option<String> {
             .and_then(|v| dwarf.attr_string(&unit, v).ok())
             .and_then(|s| s.to_string_lossy().ok().map(|c| c.into_owned()))
             .and_then(|p| producer_has_fortran_int8_flag(&p).map(str::to_string));
+
+        let cu_low_pc = root
+            .attr_value(gimli::DW_AT_low_pc)
+            .and_then(|v| dwarf.attr_address(&unit, v).ok().flatten());
+        let cu_high_pc = cu_low_pc.and_then(|low| match root.attr_value(gimli::DW_AT_high_pc) {
+            Some(AttributeValue::Udata(len)) => Some(low.saturating_add(len)),
+            Some(v) => dwarf.attr_address(&unit, v).ok().flatten(),
+            None => None,
+        });
 
         // Fallback for compilers (such as Cray Fortran) that omit CLI flags from DW_AT_producer:
         // inspect MPI constants and default integer status variable `ierr`/`ierror` in this CU.
@@ -322,6 +451,13 @@ pub fn detect_fortran_default_integer8(path: &Path) -> Option<String> {
         };
 
         if !uses_mpi {
+            if let (Some(low), Some(high)) = (cu_low_pc, cu_high_pc) {
+                if cu_calls_address(&obj, low, high, &mpi_call_targets) {
+                    uses_mpi = true;
+                }
+            }
+        }
+        if !uses_mpi {
             continue;
         }
         if let Some(flag) = producer_flag {
@@ -388,10 +524,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn demangles_gfortran_cpp_and_versioned_symbols() {
+    fn demangles_gfortran_ifx_cpp_and_versioned_symbols() {
         assert_eq!(
             demangle_symbol("__solver_mod_MOD_halo_step"),
             "solver_mod::halo_step"
+        );
+        assert_eq!(
+            demangle_symbol("f_leak_mod_mp_fortran_alloc_grid_"),
+            "f_leak_mod::fortran_alloc_grid"
         );
         assert_eq!(
             demangle_symbol("pthread_cond_wait@@GLIBC_2.3.2"),
@@ -421,6 +561,14 @@ mod tests {
         assert_eq!(
             producer_has_fortran_int8_flag("Intel Fortran -i8 -O2"),
             Some("-i8")
+        );
+        assert_eq!(
+            producer_has_fortran_int8_flag("Intel Fortran -integer-size 64 -O0"),
+            Some("-integer-size 64")
+        );
+        assert_eq!(
+            producer_has_fortran_int8_flag("Intel Fortran -integer-size:64 -O0"),
+            Some("-integer-size:64")
         );
         assert_eq!(
             producer_has_fortran_int8_flag("Cray Fortran -s integer64"),
