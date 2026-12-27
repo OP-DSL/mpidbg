@@ -711,10 +711,9 @@ async fn execute_on_node(
             for r in ranks_vec {
                 match mgr.ensure_gdb_for_rank(r).await {
                     Ok(g) => match g.read_registers().await {
-                        Ok(regs) => out.push((
-                            RankSet::singleton(r),
-                            AggregatedPayload::Registers { regs },
-                        )),
+                        Ok(regs) => {
+                            out.push((RankSet::singleton(r), AggregatedPayload::Registers { regs }))
+                        }
                         Err(e) => out.push((
                             RankSet::singleton(r),
                             AggregatedPayload::Error {

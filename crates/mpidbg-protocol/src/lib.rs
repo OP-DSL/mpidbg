@@ -15,9 +15,9 @@ pub use security::{
     constant_time_eq_slice, decode_auth_token, derive_overlay_session_keys,
     derive_overlay_session_secrets, encode_auth_token, generate_auth_token, hmac_sha256,
     overlay_client_tag, overlay_frame_mac, overlay_frame_nonce, overlay_server_tag, sha256,
-    AEAD_TAG_LEN, AUTH_TOKEN_ENV, OVERLAY_CLIENT_AUTH_LEN, OVERLAY_CLIENT_HELLO_LEN,
-    OVERLAY_ENCRYPT_ENV, OVERLAY_HANDSHAKE_MAGIC, OVERLAY_SERVER_HELLO_LEN, OverlayCipherMode,
-    OverlaySessionSecrets, RUNTIME_DIR_ENV,
+    OverlayCipherMode, OverlaySessionSecrets, AEAD_TAG_LEN, AUTH_TOKEN_ENV,
+    OVERLAY_CLIENT_AUTH_LEN, OVERLAY_CLIENT_HELLO_LEN, OVERLAY_ENCRYPT_ENV,
+    OVERLAY_HANDSHAKE_MAGIC, OVERLAY_SERVER_HELLO_LEN, RUNTIME_DIR_ENV,
 };
 #[cfg(unix)]
 pub use security::{
@@ -1348,12 +1348,7 @@ impl MpidbgFrameCodec {
     }
 
     /// Builds an encrypted and authenticated codec using RFC 8439 ChaCha20-Poly1305 (`WI-118`).
-    pub fn encrypted(
-        tx_key: [u8; 32],
-        tx_iv: [u8; 12],
-        rx_key: [u8; 32],
-        rx_iv: [u8; 12],
-    ) -> Self {
+    pub fn encrypted(tx_key: [u8; 32], tx_iv: [u8; 12], rx_key: [u8; 32], rx_iv: [u8; 12]) -> Self {
         Self {
             tx: CodecMode::AeadChaCha20Poly1305 {
                 key: tx_key,
@@ -1514,10 +1509,7 @@ mod tests {
             tag(&AggregatedPayload::Disassembly { lines: Vec::new() }),
             23
         );
-        assert_eq!(
-            tag(&AggregatedPayload::Registers { regs: Vec::new() }),
-            24
-        );
+        assert_eq!(tag(&AggregatedPayload::Registers { regs: Vec::new() }), 24);
         // AggregatedPayload (replies): PointerInfo sits between HeapSample (12) and SanitizerReport (14).
         assert_eq!(tag(&AggregatedPayload::Ack), 1);
         assert_eq!(tag(&AggregatedPayload::Running), 4);
@@ -1725,9 +1717,7 @@ mod tests {
 
         // Confidentiality: plaintext bytes must never appear in encrypted wire output.
         assert!(
-            !wire1
-                .windows(secret.len())
-                .any(|w| w == secret.as_bytes()),
+            !wire1.windows(secret.len()).any(|w| w == secret.as_bytes()),
             "AEAD wire frame leaked plaintext secret"
         );
         assert!(

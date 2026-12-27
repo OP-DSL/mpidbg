@@ -1461,7 +1461,10 @@ pub fn format_disassembly_buckets(buckets: Vec<(RankSet, AggregatedPayload)>) ->
     }
     for (err, rs) in errors {
         let min_r = rs.iter().next().unwrap_or(u32::MAX);
-        ordered.push((min_r, format!("{}: <error: {err}>", format_rank_ranges(&rs))));
+        ordered.push((
+            min_r,
+            format!("{}: <error: {err}>", format_rank_ranges(&rs)),
+        ));
     }
     ordered.sort_by_key(|(m, _)| *m);
     if ordered.is_empty() {
@@ -1528,10 +1531,7 @@ pub fn format_registers_buckets(
         by_rank.sort_by_key(|(m, _, _)| *m);
         if by_rank.len() == 1 {
             let (_, rs, v) = &by_rank[0];
-            out.push(format!(
-                "  {name:<8} = {v}  {}",
-                format_rank_ranges(rs)
-            ));
+            out.push(format!("  {name:<8} = {v}  {}", format_rank_ranges(rs)));
         } else {
             out.push(format!("  {name:<8} (differs):"));
             for (_, rs, v) in by_rank {

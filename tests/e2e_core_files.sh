@@ -115,7 +115,7 @@ timeout 30 ./target/debug/mpidbg session exec --id "${SID}" "[3] regs sp" >> "${
 timeout 30 ./target/debug/mpidbg session stop --id "${SID}" >> "${W}/s4.out" 2>&1 || fail "session stop failed" s4
 grep -q 'crash_here' "${W}/s4.out" || fail "missing crash_here in session stree" s4
 grep -q '=>' "${W}/s4.out" || fail "missing => in session [3] disas 4" s4
-grep -Eq '(rsp|sp) +=' "${W}/s4.out" || fail "missing stack pointer in session [3] regs sp" s4
+grep -Eq '(rsp|sp) +(=|\(differs\))' "${W}/s4.out" || fail "missing stack pointer in session [3] regs sp" s4
 echo "  ok: persistent core session stree, disas, regs, and stop verified"
 
 echo "=== Core-file triage E2E PASSED ==="

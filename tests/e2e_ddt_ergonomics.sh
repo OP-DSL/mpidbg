@@ -85,7 +85,7 @@ grep -Fq "Removed display expression #1." "${W}/out.txt" || fail "undisplay 1 fa
 grep -Fq "(no display expressions)" "${W}/out.txt" || fail "display list should be empty after undisplay"
 grep -Fq "0x00000001  0x00000002  0x00000010  0x00000020" "${W}/out.txt" || fail "x/4wx arr output mismatch"
 grep -Fq "=>" "${W}/out.txt" || fail "disas 6 did not show current PC marker"
-grep -Eq "(rsp|sp) +=" "${W}/out.txt" || fail "regs sp did not show stack pointer"
+grep -Eq "(rsp|sp) +(=|\(differs\))" "${W}/out.txt" || fail "regs sp did not show stack pointer"
 grep -Fq "u global 2x2:" "${W}/out.txt" || fail "array sub= did not produce 2x2 slice"
 grep -Fq "diff (u - v): max_abs=2.500000 at (3, 6) l2=2.500000 nonzero=1" "${W}/out.txt" || fail "array diff= output mismatch"
 

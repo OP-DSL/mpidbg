@@ -1534,8 +1534,14 @@ rip            0x401234            0x401234 <main+20>
         let regs = parse_info_registers_output(x86);
         assert_eq!(regs.len(), 3);
         assert_eq!(regs[0], ("rax".into(), "0x2a 42".into()));
-        assert_eq!(regs[1], ("rsp".into(), "0x7ffc12345670 0x7ffc12345670".into()));
-        assert_eq!(regs[2], ("rip".into(), "0x401234 0x401234 <main+20>".into()));
+        assert_eq!(
+            regs[1],
+            ("rsp".into(), "0x7ffc12345670 0x7ffc12345670".into())
+        );
+        assert_eq!(
+            regs[2],
+            ("rip".into(), "0x401234 0x401234 <main+20>".into())
+        );
 
         let arm = "\
 x0             0x1                 1
@@ -1545,7 +1551,10 @@ pc             0xaaaa00001234      0xaaaa00001234 <crash_here+16>
         let aregs = parse_info_registers_output(arm);
         assert_eq!(aregs.len(), 3);
         assert_eq!(aregs[0], ("x0".into(), "0x1 1".into()));
-        assert_eq!(aregs[1], ("sp".into(), "0xffffe0001000 0xffffe0001000".into()));
+        assert_eq!(
+            aregs[1],
+            ("sp".into(), "0xffffe0001000 0xffffe0001000".into())
+        );
     }
 }
 

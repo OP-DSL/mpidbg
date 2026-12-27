@@ -895,7 +895,12 @@ async fn handle_tool_call(
                 _ => return bad_args("exe must be a non-empty executable path"),
             };
             let cores = match string_array_of(&args, "cores") {
-                Ok(v) if v.iter().all(|c| !c.trim().is_empty() && !c.starts_with('-')) => v,
+                Ok(v)
+                    if v.iter()
+                        .all(|c| !c.trim().is_empty() && !c.starts_with('-')) =>
+                {
+                    v
+                }
                 Ok(_) => return bad_args("cores entries must be non-empty paths"),
                 Err(e) => return bad_args(e),
             };

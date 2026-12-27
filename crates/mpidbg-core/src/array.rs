@@ -130,7 +130,9 @@ impl SliceRange {
     pub fn parse(s: &str) -> Result<Self, String> {
         let parts: Vec<&str> = s.trim().split(':').collect();
         if parts.is_empty() || parts.len() > 3 {
-            return Err(format!("bad slice range `{s}` (expected [start]:[stop][:step])"));
+            return Err(format!(
+                "bad slice range `{s}` (expected [start]:[stop][:step])"
+            ));
         }
         let parse_opt = |tok: &str, name: &str| -> Result<Option<usize>, String> {
             let t = tok.trim();
@@ -933,7 +935,12 @@ mod tests {
         // Error cases
         assert!(SliceRange::parse("0:2:0").is_err());
         assert!(ArraySpec::parse("u local=5x6 grid=2x2 sub=0:2").is_err());
-        assert!(g.subslice(&[SliceRange::parse("10:12").unwrap(), SliceRange::parse(":").unwrap()]).is_err());
+        assert!(g
+            .subslice(&[
+                SliceRange::parse("10:12").unwrap(),
+                SliceRange::parse(":").unwrap()
+            ])
+            .is_err());
 
         // Element-wise diff
         let mut other = g.clone();

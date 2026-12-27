@@ -952,7 +952,10 @@ mod tests {
     }
 
     fn hex_decode(s: &str) -> Vec<u8> {
-        let clean: String = s.chars().filter(|c| !c.is_whitespace() && *c != ':').collect();
+        let clean: String = s
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != ':')
+            .collect();
         assert_eq!(clean.len() % 2, 0);
         (0..clean.len() / 2)
             .map(|i| u8::from_str_radix(&clean[2 * i..2 * i + 2], 16).unwrap())
@@ -967,23 +970,21 @@ mod tests {
     fn wi118_chacha20_poly1305_matches_rfc8439_vectors() {
         // RFC 8439 §2.3.2 ChaCha20 block function test vector.
         let key: [u8; 32] = core::array::from_fn(|i| i as u8);
-        let nonce = [0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00];
+        let nonce = [
+            0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x4a, 0x00, 0x00, 0x00, 0x00,
+        ];
         let block = chacha20_block(&key, 1, &nonce);
-        assert_eq!(
-            hex_encode(&block[..16]),
-            "10f1e7e4d13b5915500fdd1fa32071c4"
-        );
+        assert_eq!(hex_encode(&block[..16]), "10f1e7e4d13b5915500fdd1fa32071c4");
         assert_eq!(
             hex_encode(&block[48..64]),
             "b5129cd1de164eb9cbd083e8a2503c4e"
         );
 
         // RFC 8439 §2.5.2 Poly1305 MAC test vector.
-        let poly_key: [u8; 32] = hex_decode(
-            "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b",
-        )
-        .try_into()
-        .unwrap();
+        let poly_key: [u8; 32] =
+            hex_decode("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")
+                .try_into()
+                .unwrap();
         let poly_tag = poly1305_mac(&poly_key, b"Cryptographic Forum Research Group");
         assert_eq!(hex_encode(&poly_tag), "a8061dc1305136c6c22b8baf0c0127a9");
 

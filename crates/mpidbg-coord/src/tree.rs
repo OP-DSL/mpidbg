@@ -1467,13 +1467,14 @@ mod tests {
                     overlay_server_handshake_with_mode(&mut rd, &mut wr, &token, mode)
                         .await
                         .unwrap();
-                let mut buf = BytesMut::new();
-                let got = read_wire_msg(&mut rd, &mut rx, &mut buf).await.unwrap();
+                let mut rx_buf = BytesMut::new();
+                let mut tx_buf = BytesMut::new();
+                let got = read_wire_msg(&mut rd, &mut rx, &mut rx_buf).await.unwrap();
                 assert_eq!(got, Some(WireMessage::Heartbeat { seq: 42 }));
                 write_wire_msg(
                     &mut wr,
                     &mut tx,
-                    &mut buf,
+                    &mut tx_buf,
                     WireMessage::Heartbeat { seq: 43 },
                 )
                 .await
@@ -1485,16 +1486,17 @@ mod tests {
                 overlay_client_handshake_with_mode(&mut rd, &mut wr, &token, mode)
                     .await
                     .unwrap();
-            let mut buf = BytesMut::new();
+            let mut tx_buf = BytesMut::new();
+            let mut rx_buf = BytesMut::new();
             write_wire_msg(
                 &mut wr,
                 &mut tx,
-                &mut buf,
+                &mut tx_buf,
                 WireMessage::Heartbeat { seq: 42 },
             )
             .await
             .unwrap();
-            let reply = read_wire_msg(&mut rd, &mut rx, &mut buf).await.unwrap();
+            let reply = read_wire_msg(&mut rd, &mut rx, &mut rx_buf).await.unwrap();
             assert_eq!(reply, Some(WireMessage::Heartbeat { seq: 43 }));
             srv.await.unwrap();
         }
