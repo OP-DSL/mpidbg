@@ -164,6 +164,15 @@ export function escapeHtml(raw: string): string {
     .replace(/'/g, "&#39;");
 }
 
+/** Wraps bare rank/range shorthands (`0`, `1-3`, `0, 2, 5-7`, `0..7:2`) in `[...]`. */
+export function normalizeFocusExpr(raw: string): string {
+  const trimmed = raw.trim();
+  if (/^\d[\d\s,.:-]*$/.test(trimmed)) {
+    return `[${trimmed}]`;
+  }
+  return trimmed;
+}
+
 function formatNum(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) {
     return "—";
@@ -318,27 +327,54 @@ function wrapPage(nonce: string, title: string, bodyHtml: string, scriptJs: stri
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  table {
-    width: 100%;
+  .table-card {
+    overflow-x: auto;
+    padding: 0;
+  }
+  table.mq-table {
+    width: max-content;
+    min-width: 100%;
     border-collapse: collapse;
     font-size: 11px;
   }
-  th, td {
+  table.mq-table th, table.mq-table td {
+    white-space: nowrap;
     text-align: left;
-    padding: 2px 4px;
-    border-bottom: 1px solid rgba(128,128,128,0.2);
-    vertical-align: top;
+    padding: 4px 8px;
+    vertical-align: middle;
+    border-bottom: 1px solid var(--vscode-panel-border, rgba(128,128,128,0.28));
+    border-right: 1px solid rgba(128,128,128,0.14);
+  }
+  table.mq-table th:last-child, table.mq-table td:last-child {
+    border-right: none;
+  }
+  table.mq-table thead th {
+    background: rgba(128,128,128,0.12);
+    font-weight: 600;
+  }
+  table.mq-table tbody tr:last-child td {
+    border-bottom: none;
+  }
+  table.mq-table tbody tr:hover td {
+    background: var(--vscode-list-hoverBackground, rgba(128,128,128,0.12));
+  }
+  input[type="text"], select {
+    font-family: var(--vscode-editor-font-family, monospace);
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 3px;
   }
   input[type="text"] {
     flex: 1;
     min-width: 80px;
-    font-family: var(--vscode-editor-font-family, monospace);
-    font-size: 11px;
-    padding: 2px 6px;
     background: var(--vscode-input-background);
     color: var(--vscode-input-foreground);
     border: 1px solid var(--vscode-input-border, rgba(128,128,128,0.4));
-    border-radius: 3px;
+  }
+  select {
+    background: var(--vscode-dropdown-background, var(--vscode-input-background));
+    color: var(--vscode-dropdown-foreground, var(--vscode-input-foreground));
+    border: 1px solid var(--vscode-dropdown-border, var(--vscode-input-border, rgba(128,128,128,0.4)));
   }
   svg.graph {
     width: 100%;
@@ -387,6 +423,26 @@ if (exprForm) {
     if (val) {
       vscode.postMessage({ type: 'addExpr', expr: val });
       input.value = '';
+    }
+  });
+}
+const focusForm = document.getElementById('focus-form');
+if (focusForm) {
+  focusForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const input = document.getElementById('focus-input');
+    const val = (input && input.value || '').trim();
+    if (val) {
+      vscode.postMessage({ type: 'focus', expr: val });
+    }
+  });
+}
+const rankSelect = document.getElementById('rank-select');
+if (rankSelect) {
+  rankSelect.addEventListener('change', () => {
+    const val = (rankSelect.value || '').trim();
+    if (val) {
+      vscode.postMessage({ type: 'focus', expr: val });
     }
   });
 }
@@ -474,7 +530,26 @@ export function renderStackTreeHtml(data: StackTreeResponse | null, nonce: strin
       ? `<div class="banner error small">${data.errors.map(escapeHtml).join("<br>")}</div>`
       : "";
 
+  const rankSelectHtml =
+    data.worldSize > 0 && data.worldSize <= 128
+      ? `<select id="rank-select" title="Jump to single rank">
+          <option value="">Rank…</option>
+          ${Array.from({ length: data.worldSize }, (_, r) => {
+            const expr = `[${r}]`;
+            const selected = data.focusedRanks === expr ? " selected" : "";
+            return `<option value="${expr}"${selected}>r${r}</option>`;
+          }).join("")}
+        </select>`
+      : "";
+
+  const focusFormHtml = `<form id="focus-form" class="bar">
+    <input id="focus-input" type="text" placeholder="Rank or pset (e.g. 0, 1-3, [0,2], $all, comm('row')[0])" value="${escapeHtml(data.focusedName)}" />
+    ${rankSelectHtml}
+    <button type="submit" class="primary">Focus</button>
+  </form>`;
+
   const body = `
+    ${focusFormHtml}
     <div class="small muted" style="margin-bottom:6px">
       World: <strong>${data.worldSize}</strong> · Focus: <code>${escapeHtml(data.focusedName)}</code> ${escapeHtml(data.focusedRanks)} ·
       Stopped: ${escapeHtml(data.stoppedRanks)} · Faulting: ${escapeHtml(data.faultingRanks)}
@@ -711,13 +786,14 @@ export function renderMessageQueuesHtml(data: MessageQueuesResponse | null, nonc
 
   const tableRows = data.ranks
     .map((rq) => {
+      const rankBtn = `<button class="pill mono" data-action="focus" data-expr="[${rq.rank}]" title="Focus rank ${rq.rank}">r${rq.rank}</button>`;
       if (rq.ops.length === 0) {
-        return `<tr><td class="mono">r${rq.rank}</td><td class="muted">${escapeHtml(rq.blockedIn || "—")}</td><td class="muted" colspan="4">no pending ops</td></tr>`;
+        return `<tr><td>${rankBtn}</td><td class="muted">${escapeHtml(rq.blockedIn || "—")}</td><td class="muted" colspan="4">no pending ops</td></tr>`;
       }
       return rq.ops
         .map(
           (op) => `<tr>
-            <td class="mono">r${rq.rank}</td>
+            <td>${rankBtn}</td>
             <td class="mono">${escapeHtml(rq.blockedIn || "—")}</td>
             <td>${escapeHtml(op.class)}</td>
             <td class="mono">${op.peer < 0 ? "ANY" : op.peer}</td>
@@ -733,8 +809,8 @@ export function renderMessageQueuesHtml(data: MessageQueuesResponse | null, nonc
     ${verdict}
     ${notices.join("")}
     ${graphSvg ? `<div class="card">${graphSvg}</div>` : ""}
-    <div class="card" style="overflow-x:auto">
-      <table>
+    <div class="card table-card">
+      <table class="mq-table">
         <thead><tr><th>Rank</th><th>Blocked In</th><th>Class</th><th>Peer</th><th>Tag</th><th>Comm / Size</th></tr></thead>
         <tbody>${tableRows || `<tr><td colspan="6" class="muted">No queue data</td></tr>`}</tbody>
       </table>

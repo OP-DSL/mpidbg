@@ -1561,11 +1561,12 @@ impl DapSession {
         let Some(sess) = self.session().cloned() else {
             bail!("no active mpidbg session");
         };
-        if PsetRegistry::needs_topology(&args.expr) {
+        let expr = normalize_focus_expr(&args.expr);
+        if PsetRegistry::needs_topology(&expr) {
             sess.refresh_topology().await;
         }
         let (focused_name, focused_ranks, count) = sess.with_psets_mut(|ps| -> Result<_> {
-            let set = ps.focus_expr(&args.expr)?;
+            let set = ps.focus_expr(&expr)?;
             let name = if let Some(def) = args.define_as.as_deref().map(str::trim) {
                 if !def.is_empty() {
                     ps.define(def, set.clone())?;
@@ -1585,6 +1586,22 @@ impl DapSession {
             focused_ranks,
             count,
         })?)
+    }
+}
+
+/// Accepts bare rank/range shorthands (`"0"`, `"1-3"`, `"0, 2, 5-7"`, `"0..7:2"`) in addition to
+/// full pset algebra (`"[0-3]"`, `"$all"`, `"comm('row')[0]"`).
+fn normalize_focus_expr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.as_bytes()[0].is_ascii_digit()
+        && trimmed.bytes().all(|b| {
+            b.is_ascii_digit() || b.is_ascii_whitespace() || matches!(b, b',' | b'-' | b'.' | b':')
+        })
+    {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -1870,5 +1887,19 @@ mod tests {
             assert_eq!(resp["success"], true);
             assert_eq!(resp["body"]["active"], false);
         }
+    }
+
+    #[test]
+    fn normalizes_bare_rank_and_range_focus_expressions() {
+        assert_eq!(normalize_focus_expr("0"), "[0]");
+        assert_eq!(normalize_focus_expr("  3  "), "[3]");
+        assert_eq!(normalize_focus_expr("0-3"), "[0-3]");
+        assert_eq!(normalize_focus_expr("0, 2, 5-7"), "[0, 2, 5-7]");
+        assert_eq!(normalize_focus_expr("0..7:2"), "[0..7:2]");
+        assert_eq!(normalize_focus_expr("[0-3]"), "[0-3]");
+        assert_eq!(normalize_focus_expr("$all"), "$all");
+        assert_eq!(normalize_focus_expr("$all - [0]"), "$all - [0]");
+        assert_eq!(normalize_focus_expr("comm('row')[0]"), "comm('row')[0]");
+        assert_eq!(normalize_focus_expr("cart[0,*]"), "cart[0,*]");
     }
 }
