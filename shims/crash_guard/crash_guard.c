@@ -289,6 +289,11 @@ static void mpidbg_crash_guard_init(void) {
     /* Prevent UCX and Open MPI OPAL from hijacking fatal signals away from mpidbg. */
     setenv("UCX_ERROR_SIGNALS", "", 1);
     setenv("OMPI_MCA_opal_signal", "", 1);
+    /* Line-buffer piped stdout so printf("...\n") without fflush() appears live while stepping. */
+    const char *no_lbuf = getenv("MPIDBG_NO_LINEBUF");
+    if ((!no_lbuf || no_lbuf[0] == '\0' || no_lbuf[0] == '0') && !isatty(STDOUT_FILENO)) {
+        (void)setvbuf(stdout, NULL, _IOLBF, 0);
+    }
     mpidbg_crash_guard_install_handlers();
 }
 

@@ -281,7 +281,12 @@ async fn handle_session_event(first: SessionEvent, session: &mut DapSession, wri
                         .unwrap_or_default()
                 };
                 let category = if is_stderr { "stderr" } else { "stdout" };
-                writer.send_output(category, &format!("{prefix} {line}\n"));
+                let text = if prefix.is_empty() {
+                    format!("{line}\n")
+                } else {
+                    format!("{prefix} {line}\n")
+                };
+                writer.send_output(category, &text);
             }
             SessionEvent::RanksStopped {
                 ranks,

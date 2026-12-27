@@ -434,6 +434,7 @@ Build the application with `-fsanitize=address` (or `undefined`) for `--sanitize
 | **Safety & triage** | | |
 | `MPIDBG_START_AT` | `mpi-init` | Default initial stop point (`mpi-init`, `main`, or `hold`). |
 | `MPIDBG_NO_CRASH_GUARD` | unset | Set to `1` to disable preloading `libmpidbg_crash_guard.so`. |
+| `MPIDBG_NO_LINEBUF` | unset | Set to `1` to keep default libc full buffering on piped `stdout` instead of line-buffering `printf` output while stepping. |
 | `MPIDBG_NO_ERRTRAP` | unset | Set to `1` to disable synchronous `MPI_Comm_errhandler` trapping under `--msgq`. |
 | `MPIDBG_NO_ARGCHECK` | unset | Disable extra invalid-argument checks in the `--msgq` PMPI tracker. |
 | `MPIDBG_ALLOW_FORTRAN_INT8` | unset | Set to `1` to bypass the pre-launch DWARF refusal for 8-byte default `INTEGER` Fortran binaries. |
