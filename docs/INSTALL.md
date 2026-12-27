@@ -106,8 +106,12 @@ cargo build --release --locked --bins
 ./scripts/install.sh ~/.local release                  # <prefix>/bin and <prefix>/lib/mpidbg
 ```
 
-The C compiler builds the preload libraries: `$CC` if set, otherwise `gcc`. Without the install step,
-`target/release/mpidbg` runs in place.
+The C compiler builds the preload libraries: `$CC` if set, otherwise `gcc`. On Linux, Cargo also defaults
+the Rust linker to `gcc` (via `.cargo/config.toml`) so source builds work cleanly under HPE Cray
+`PrgEnv-cray` (where Cray's `cc` wrapper injects clang `-plugin-opt=` flags rejected by `rust-lld` and
+can implicitly link Cray MPI libraries into the debugger). On systems without `gcc`, override with
+`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` / `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` and
+`CC`. Without the install step, `target/release/mpidbg` runs in place.
 
 ## aarch64 (experimental)
 
