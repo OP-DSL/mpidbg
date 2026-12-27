@@ -1788,7 +1788,7 @@ impl SessionController {
         (tree, errors)
     }
 
-    async fn fetch_stacks(
+    pub async fn fetch_stacks(
         &self,
         target: &RankSet,
         max_depth: u32,

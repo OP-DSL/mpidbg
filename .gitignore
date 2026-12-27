@@ -17,6 +17,9 @@
 *~
 .vscode/
 .idea/
+editors/vscode/node_modules/
+editors/vscode/out/
+editors/vscode/*.vsix
 
 # Runtime / Offline logs & scratch
 *.log

@@ -77,7 +77,7 @@ variables. The same works for AMD GPUs through `rocgdb`.
 | **GPUs** | CUDA (`cuda-gdb`) and HIP/ROCm (`rocgdb`): device focus, kernel breakpoints, fault attribution to the offending rank. |
 | **Arrays and memory** | Stitch distributed arrays and export slices (heatmap / NumPy); heap tracking, allocation sites & exit leak reports (`--heap`), zero-rebuild heap checks (`--heap-check`), `ptrinfo`, suppressions, pre-OOM guard (`--mem-threshold`), GPU memory (`heap gpu`, `--gpu-memcheck`), and ASan/UBSan aggregation. |
 | **Reverse debugging & core files** | Record each rank with [`rr`](https://rr-project.org) and step *backwards*, or triage post-mortem ELF core dumps with `mpidbg core ./app cores/`. |
-| **Terminal UI** | Source, stack tree, locals, console; mouse and keyboard; GDB-style keys (`c` `n` `s` `f`), rebindable in `keys.conf`. |
+| **Terminal UI & VS Code** | Split-pane TUI (source, stack tree, locals, console, GDB-style keys) plus `mpidbg dap` and a Remote-SSH VS Code extension (`editors/vscode/`) with Parallel Stack Tree, Sparklines, and Message Queues panels. |
 
 The [User Guide](docs/USER_GUIDE.md) documents every command.
 

@@ -1,0 +1,365 @@
+{
+  "name": "mpidbg-vscode",
+  "displayName": "mpidbg — Parallel MPI Debugger",
+  "description": "VS Code Remote-SSH Debug Adapter Protocol (DAP) frontend for mpidbg with Parallel Stack Tree, Cross-Rank Sparklines, and MPI Message Queues / Deadlock Graph panels.",
+  "version": "0.1.0",
+  "publisher": "op-dsl",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/OP-DSL/mpidbg.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "categories": [
+    "Debuggers"
+  ],
+  "activationEvents": [
+    "onDebugResolve:mpidbg",
+    "onView:mpidbg.stackTreeView",
+    "onView:mpidbg.sparklinesView",
+    "onView:mpidbg.messageQueuesView"
+  ],
+  "main": "./out/extension.js",
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "test": "node src/test.mjs",
+    "package": "npx --yes @vscode/vsce package"
+  },
+  "contributes": {
+    "configuration": {
+      "title": "mpidbg",
+      "properties": {
+        "mpidbg.binaryPath": {
+          "type": "string",
+          "default": "mpidbg",
+          "description": "Path to the mpidbg executable on the workspace/Remote-SSH host."
+        },
+        "mpidbg.extraArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra arguments inserted before `dap` when launching the debug adapter."
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "mpidbg-mpi",
+          "title": "mpidbg MPI",
+          "icon": "resources/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "mpidbg-mpi": [
+        {
+          "type": "webview",
+          "id": "mpidbg.stackTreeView",
+          "name": "Parallel Stack Tree"
+        },
+        {
+          "type": "webview",
+          "id": "mpidbg.sparklinesView",
+          "name": "Cross-Rank Sparklines"
+        },
+        {
+          "type": "webview",
+          "id": "mpidbg.messageQueuesView",
+          "name": "MPI Message Queues"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "mpidbg.focusProcessSet",
+        "title": "mpidbg: Focus Process Set",
+        "icon": "$(target)"
+      },
+      {
+        "command": "mpidbg.refreshPanels",
+        "title": "mpidbg: Refresh MPI Panels",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "mpidbg.addSparklineExpression",
+        "title": "mpidbg: Add Sparkline Expression",
+        "icon": "$(add)"
+      },
+      {
+        "command": "mpidbg.focusOutliers",
+        "title": "mpidbg: Focus Outliers ($outliers)",
+        "icon": "$(warning)"
+      },
+      {
+        "command": "mpidbg.focusDeadlocked",
+        "title": "mpidbg: Focus Deadlocked ($deadlocked)",
+        "icon": "$(debug-stop)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "mpidbg.refreshPanels",
+          "when": "view == mpidbg.stackTreeView || view == mpidbg.sparklinesView || view == mpidbg.messageQueuesView",
+          "group": "navigation"
+        },
+        {
+          "command": "mpidbg.addSparklineExpression",
+          "when": "view == mpidbg.sparklinesView",
+          "group": "navigation"
+        },
+        {
+          "command": "mpidbg.focusOutliers",
+          "when": "view == mpidbg.sparklinesView",
+          "group": "navigation"
+        },
+        {
+          "command": "mpidbg.focusDeadlocked",
+          "when": "view == mpidbg.messageQueuesView",
+          "group": "navigation"
+        }
+      ]
+    },
+    "debuggers": [
+      {
+        "type": "mpidbg",
+        "label": "mpidbg (MPI Parallel Debugger)",
+        "languages": [
+          "c",
+          "cpp",
+          "fortran",
+          "fortran-modern",
+          "cuda-cpp",
+          "python"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [],
+            "properties": {
+              "command": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Full MPI launcher argv (e.g. [\"mpirun\", \"-np\", \"4\", \"./app\"]). Overrides launcher/program."
+              },
+              "launcher": {
+                "type": "string",
+                "default": "mpirun",
+                "description": "MPI launcher executable (mpirun, mpiexec, srun)."
+              },
+              "launcherArgs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": [],
+                "description": "Additional arguments passed to the launcher before rank count."
+              },
+              "ranks": {
+                "type": "number",
+                "default": 4,
+                "description": "Number of MPI ranks to launch."
+              },
+              "program": {
+                "type": "string",
+                "description": "Path to the MPI executable."
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": [],
+                "description": "Command-line arguments passed to the MPI program."
+              },
+              "cwd": {
+                "type": "string",
+                "default": "${workspaceFolder}",
+                "description": "Working directory for the MPI job."
+              },
+              "env": {
+                "type": "object",
+                "default": {},
+                "description": "Extra environment variables passed to the MPI launch."
+              },
+              "msgq": {
+                "type": "boolean",
+                "default": true,
+                "description": "Load the PMPI message-queue & deadlock tracker (--msgq)."
+              },
+              "heap": {
+                "type": "boolean",
+                "default": false,
+                "description": "Enable per-rank heap tracking (--heap)."
+              },
+              "heapCheck": {
+                "type": "string",
+                "description": "Optional --heap-check spec (fast, balanced, thorough, guard-after, ...)."
+              },
+              "sanitizers": {
+                "type": "boolean",
+                "default": false,
+                "description": "Capture per-rank ASan/UBSan reports (--sanitizers)."
+              },
+              "memThreshold": {
+                "type": "string",
+                "description": "Optional pre-OOM memory threshold (e.g. 85%, 4G, 80%:warn)."
+              },
+              "stopOnEntry": {
+                "type": "boolean",
+                "default": true,
+                "description": "Stop at program entry before continuing."
+              },
+              "startAt": {
+                "type": "string",
+                "enum": [
+                  "main",
+                  "mpi-init",
+                  "hold"
+                ],
+                "description": "Where launch holds ranks before handing control to VS Code."
+              }
+            }
+          },
+          "attach": {
+            "required": [],
+            "properties": {
+              "slurmJob": {
+                "type": "number",
+                "description": "Running Slurm job ID to attach to."
+              },
+              "pbsJob": {
+                "type": "string",
+                "description": "Running PBS/OpenPBS job ID to attach to."
+              },
+              "core": {
+                "type": "object",
+                "required": [
+                  "program",
+                  "cores"
+                ],
+                "properties": {
+                  "program": {
+                    "type": "string",
+                    "description": "Path to the executable matching the core dumps."
+                  },
+                  "cores": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Core file paths or directories containing ELF ET_CORE dumps."
+                  }
+                },
+                "description": "Open post-mortem ELF core files in read-only mode."
+              },
+              "heap": {
+                "type": "boolean",
+                "default": false,
+                "description": "Inject heap tracker into live attached ranks."
+              },
+              "heapCheck": {
+                "type": "string",
+                "description": "Optional --heap-check spec when injecting heap tracking."
+              },
+              "cwd": {
+                "type": "string",
+                "default": "${workspaceFolder}",
+                "description": "Working directory for source path resolution."
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "mpidbg",
+            "request": "launch",
+            "name": "mpidbg: Launch with mpirun",
+            "launcher": "mpirun",
+            "ranks": 4,
+            "program": "${workspaceFolder}/app",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "msgq": true,
+            "stopOnEntry": true
+          },
+          {
+            "type": "mpidbg",
+            "request": "launch",
+            "name": "mpidbg: Launch with srun",
+            "launcher": "srun",
+            "launcherArgs": [
+              "--overlap"
+            ],
+            "ranks": 4,
+            "program": "${workspaceFolder}/app",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "msgq": true,
+            "stopOnEntry": true
+          },
+          {
+            "type": "mpidbg",
+            "request": "attach",
+            "name": "mpidbg: Attach to Slurm job",
+            "slurmJob": 123456,
+            "cwd": "${workspaceFolder}"
+          },
+          {
+            "type": "mpidbg",
+            "request": "attach",
+            "name": "mpidbg: Inspect ELF core dumps",
+            "core": {
+              "program": "${workspaceFolder}/app",
+              "cores": [
+                "${workspaceFolder}/cores"
+              ]
+            },
+            "cwd": "${workspaceFolder}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "mpidbg: Launch MPI job (mpirun)",
+            "description": "Launch an MPI executable under mpidbg using mpirun",
+            "body": {
+              "type": "mpidbg",
+              "request": "launch",
+              "name": "mpidbg: Launch MPI",
+              "launcher": "mpirun",
+              "ranks": 4,
+              "program": "^\"\\${workspaceFolder}/${1:app}\"",
+              "msgq": true,
+              "stopOnEntry": true
+            }
+          },
+          {
+            "label": "mpidbg: Attach to Slurm job",
+            "description": "Attach mpidbg to a running Slurm MPI job",
+            "body": {
+              "type": "mpidbg",
+              "request": "attach",
+              "name": "mpidbg: Attach Slurm",
+              "slurmJob": 123456
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}

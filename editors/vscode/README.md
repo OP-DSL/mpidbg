@@ -1,0 +1,69 @@
+# mpidbg for VS Code (Remote-SSH)
+
+A lightweight Debug Adapter Protocol (`DAP`) extension that connects VS Code over **Remote-SSH** to
+`mpidbg dap` with **zero X11 forwarding**. Because `extensionKind` is `["workspace"]`, the extension
+runs on the remote cluster login/compute host alongside `mpidbg`, while VS Code renders source,
+breakpoints, stacks, variables, and the three MPI webview panels locally.
+
+## Panels (Activity Bar → **mpidbg MPI**)
+1. **Parallel Stack Tree** — merged call paths across ranks with rank-count bars, divergence badges,
+   one-click rank/pset focus, and click-to-jump-to-source.
+2. **Cross-Rank Sparklines** — numeric locals and custom watched expressions with inline SVG
+   sparklines (amber outliers, red NaN/Inf markers), min/mean/σ/max stats, and **Focus Outliers**.
+3. **MPI Message Queues** — circular SVG wait-for deadlock graph, collective mismatch / incomplete
+   collective banners, per-rank pending queue table, and **Focus Deadlocked**.
+
+## Build & Install
+
+```bash
+cd editors/vscode
+npm install
+npm run compile
+npm test
+npm run package        # produces mpidbg-vscode-0.1.0.vsix
+```
+
+Install the `.vsix` on your Remote-SSH host via **Extensions → … → Install from VSIX…** (or
+`code --install-extension mpidbg-vscode-0.1.0.vsix`).
+
+Ensure `mpidbg` and `mpidbg-daemon` are on `PATH` on the remote host, or set `mpidbg.binaryPath`
+in Remote Settings.
+
+## Example `.vscode/launch.json`
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "mpidbg",
+      "request": "launch",
+      "name": "mpidbg: Launch with mpirun",
+      "launcher": "mpirun",
+      "ranks": 4,
+      "program": "${workspaceFolder}/app",
+      "cwd": "${workspaceFolder}",
+      "msgq": true,
+      "stopOnEntry": true
+    },
+    {
+      "type": "mpidbg",
+      "request": "attach",
+      "name": "mpidbg: Attach to Slurm job",
+      "slurmJob": 123456
+    },
+    {
+      "type": "mpidbg",
+      "request": "attach",
+      "name": "mpidbg: Inspect ELF core dumps",
+      "core": {
+        "program": "${workspaceFolder}/app",
+        "cores": ["${workspaceFolder}/cores"]
+      }
+    }
+  ]
+}
+```
+
+In the Debug Console (`evaluate` with `context: "repl"`), any `mpidbg` command (`ranks`, `focus`,
+`why-diverged`, `deadlock`, `array`, ...) works directly alongside normal expression evaluation.

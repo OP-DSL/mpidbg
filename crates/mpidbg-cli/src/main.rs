@@ -8,6 +8,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod dap;
 mod diff_run;
 mod mcp;
 mod repeat;
@@ -247,6 +248,8 @@ enum Commands {
     },
     /// Run the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio (`WI-091`).
     Mcp,
+    /// Run the Debug Adapter Protocol (DAP) server over stdio for VS Code Remote-SSH (`WI-095`).
+    Dap,
 }
 
 #[tokio::main]
@@ -285,6 +288,10 @@ async fn main() -> Result<()> {
 
     if matches!(&cli.command, Some(Commands::Mcp)) {
         return mcp::run_mcp_stdio().await;
+    }
+
+    if matches!(&cli.command, Some(Commands::Dap)) {
+        return dap::run_dap_stdio().await;
     }
 
     if let Some(Commands::DiffRun {
@@ -524,6 +531,7 @@ async fn main() -> Result<()> {
         Some(Commands::Session { .. })
         | Some(Commands::DiffRun { .. })
         | Some(Commands::Mcp)
+        | Some(Commands::Dap)
         | None => None,
     };
 
@@ -545,6 +553,7 @@ async fn main() -> Result<()> {
         | Some(Commands::Session { .. })
         | Some(Commands::DiffRun { .. })
         | Some(Commands::Mcp)
+        | Some(Commands::Dap)
         | None => Vec::new(),
     };
     let mut engine = CommandEngine::new(initial_session).with_daemon_binary(daemon_bin);
