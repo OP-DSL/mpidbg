@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const {
   escapeHtml,
+  normalizeFocusExpr,
   renderStackTreeHtml,
   renderSparklinesHtml,
   renderMessageQueuesHtml,
@@ -11,11 +12,17 @@ const {
 
 const nonce = "testnonce1234";
 
-// 1. HTML escaping / XSS safety
+// 1. HTML escaping / XSS safety + focus expression normalization
 assert.equal(
   escapeHtml(`<script>"x"&'y'</script>`),
   "&lt;script&gt;&quot;x&quot;&amp;&#39;y&#39;&lt;/script&gt;"
 );
+assert.equal(normalizeFocusExpr("0"), "[0]");
+assert.equal(normalizeFocusExpr("1-3, 5"), "[1-3, 5]");
+assert.equal(normalizeFocusExpr("$all"), "$all");
+assert.equal(normalizeFocusExpr("[0-2]"), "[0-2]");
+assert.equal(normalizeFocusExpr("$all - [0]"), "$all - [0]");
+assert.equal(normalizeFocusExpr("comm('row')[0]"), "comm('row')[0]");
 
 // 2. Parallel Stack Tree rendering with divergence badge and safe escaping
 const treeHtml = renderStackTreeHtml(
@@ -85,6 +92,12 @@ assert.ok(treeHtml.includes(`nonce-${nonce}`), "missing CSP nonce");
 assert.ok(treeHtml.includes("main&lt;T&gt;"), "function name must be escaped");
 assert.ok(treeHtml.includes("1 divergence point(s)"), "missing divergence banner");
 assert.ok(treeHtml.includes('data-expr="[0-2]"'), "missing focus button for branch");
+assert.ok(treeHtml.includes('id="focus-form"'), "missing arbitrary focus form");
+assert.ok(treeHtml.includes('id="focus-input"'), "missing arbitrary focus input");
+assert.ok(treeHtml.includes('id="rank-select"'), "missing single-rank selector");
+for (const r of [0, 1, 2, 3]) {
+  assert.ok(treeHtml.includes(`<option value="[${r}]">r${r}</option>`), `missing rank option r${r}`);
+}
 assert.ok(!treeHtml.includes("<T>"), "raw angle brackets leaked into HTML");
 
 // 3. Cross-Rank Sparklines rendering with SVG bars & Focus Outliers button
@@ -183,5 +196,11 @@ assert.ok(msgqHtml.includes("Focus [0-1]"), "missing focus deadlocked button");
 assert.ok(msgqHtml.includes("MPI wait-for deadlock graph"), "missing deadlock graph SVG");
 assert.ok(msgqHtml.includes("<marker id=\"mpidbg-arrow\""), "missing SVG arrow marker");
 assert.ok(msgqHtml.includes("MPI_COMM_WORLD"), "missing queue table row");
+assert.ok(msgqHtml.includes('class="card table-card"'), "missing table-card wrapper");
+assert.ok(msgqHtml.includes('class="mq-table"'), "missing mq-table class");
+assert.ok(msgqHtml.includes("width: max-content;"), "missing max-content table width");
+assert.ok(msgqHtml.includes("min-width: 100%;"), "missing min-width 100% table rule");
+assert.ok(msgqHtml.includes("white-space: nowrap;"), "missing nowrap cell rule");
+assert.ok(msgqHtml.includes('data-expr="[0]"'), "missing clickable rank pill for r0");
 
 console.log("editors/vscode panel rendering tests PASSED");

@@ -4,6 +4,7 @@ import {
   MessageQueuesResponse,
   SparklinesResponse,
   StackTreeResponse,
+  normalizeFocusExpr,
   renderMessageQueuesHtml,
   renderSparklinesHtml,
   renderStackTreeHtml,
@@ -47,7 +48,9 @@ class MpidbgWebviewProvider implements vscode.WebviewViewProvider {
       }
       if (msg.type === "focus" && session && typeof msg.expr === "string") {
         try {
-          await session.customRequest("mpidbg/focus", { expr: msg.expr });
+          const expr = normalizeFocusExpr(msg.expr);
+          await session.customRequest("mpidbg/focus", { expr });
+          await vscode.commands.executeCommand("mpidbg.refreshPanels");
         } catch (err) {
           vscode.window.showErrorMessage(`mpidbg focus failed: ${err}`);
         }
@@ -219,13 +222,13 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       const expr = await vscode.window.showInputBox({
-        prompt: "Enter mpidbg process-set expression",
-        placeHolder: "$all, $faulting, $outliers, $deadlocked, [0-3], comm('row')[0]",
+        prompt: "Enter mpidbg rank or process-set expression",
+        placeHolder: "0, 1-3, [0,2], $all, $faulting, $outliers, $deadlocked, comm('row')[0]",
       });
       if (!expr) {
         return;
       }
-      await session.customRequest("mpidbg/focus", { expr });
+      await session.customRequest("mpidbg/focus", { expr: normalizeFocusExpr(expr) });
       await refreshPanels();
     }),
     vscode.commands.registerCommand("mpidbg.addSparklineExpression", async (arg?: string) => {
