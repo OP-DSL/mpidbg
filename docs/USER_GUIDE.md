@@ -131,11 +131,12 @@ cross-rank inspection commands without re-running the job:
 mpidbg core ./app core.0 core.1 core.2 core.3                 # explicit core files
 mpidbg core ./app ./cores/                                    # directory (non-ET_CORE files ignored)
 mpidbg --offline --agent -o postmortem core ./app ./cores/    # HTML/JSON/Markdown triage digest
+mpidbg session start --core --id c1 -- ./app ./cores/         # persistent core session for follow-up exec
 ```
 Rank IDs are inferred from `rank-<R>` / `rank_<R>` filenames when unique, or from contiguous
 `core[._-]<R>` (`0..N`) names; otherwise cores are numbered `0..N` in sorted order. Core sessions
 are read-only (`stree`, `ranks`, `why-diverged`, `diff-ranks`, `locals`, `print`, `stats`,
-`outliers`, `x`/`examine`, `array`, and the TUI work; `continue`/`next`/`step`/`break`/`assign`
+`outliers`, `x`/`examine`, `disas`, `regs`, `array`, and the TUI work; `continue`/`next`/`step`/`break`/`assign`
 return a read-only error). Terminating signals reported by GDB (`SIGSEGV`, `SIGABRT`, `SIGBUS`,
 `SIGFPE`, `SIGILL`) automatically populate `$faulting`.
 
@@ -157,6 +158,8 @@ assign var = val          # mutate a variable across scoped ranks (alias: `set-v
 display [expr]            # pin an expression to auto-evaluate on every stop (`undisplay <id|all>`)
 until file:line           # run to location via a temporary breakpoint
 x[/N[f][u]] addr          # raw memory viewer (`examine`; formats: x d u f c t; units: b h w g)
+disas [N]                 # disassemble N instructions (default 16) at $pc, collapsed across ranks
+regs [filter]             # cross-rank register view (alias: `registers`, `info regs`), highlighting diffs
 locals                    # locals of the current frame    (auto-selects user frame if stopped in libc/MPI)
 stats x                   # min/max/mean/sd, NaN/Inf ranks, sparkline
 outliers x                # like stats, then defines and focuses $outliers (NaN/Inf or >3 sigma)
@@ -178,6 +181,9 @@ The TUI starts the program at the beginning of `main` (C/C++) or the Fortran `pr
 | `F5` / `F6` | continue / pause |
 | `F10` / `F11` / `Shift-F11` | next / step / finish |
 | `r` / `F4` | run to cursor line (`until <file>:<line>`) |
+| `B` / `F7` | interactive breakpoints & watchpoints overlay (`Enter` jump, `d` delete, `a` break, `w` watch, `Esc` close) |
+| `D` | disassembly around `$pc` overlay (`r` refreshes, `Esc` closes) |
+| `R` | cross-rank registers overlay highlighting differences (`r` refreshes, `Esc` closes) |
 | `F8` | message queues and deadlock analysis (`r` refreshes, `Esc` closes) |
 | `H` / `F9` | memory / heap, allocation sites, and GPU memory overlay (`r` refreshes, `Esc` closes) |
 | `Tab` | cycle panes |
@@ -312,6 +318,8 @@ array '&fields::u(0,0)' local=6x5 halo=1 grid=cart('grid') order=f   # Fortran m
 - `grid=cart('name')` takes block positions from the named `MPI_Cart_create` communicator (needs `run --msgq`);
   `grid=PxQ[xR]` places rank `r` at row-major coordinates. `map=1,0` assigns array dimensions to other grid dimensions.
 - `type=f64|f32|i32|i64`; 3-D arrays show slice `slice=k` of the last dimension (default: middle).
+- `sub=r0:r1[:step],c0:c1[:step]` (aliases: `roi=`, `range=`) extracts a strided sub-region before rendering or exporting.
+- `diff=<expr2>` stitches a second array expression with the same layout and displays `expr - expr2` with `max_abs`, coordinates, L2 norm, and non-zero count.
 - `view=table` prints values, `view=stats` only the summary. Large domains are block-averaged to fit the screen.
 - Ranks must be stopped. Cells of missing blocks are NaN and reported as `MISSING BLOCKS`.
 

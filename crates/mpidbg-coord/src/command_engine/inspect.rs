@@ -1423,3 +1423,140 @@ pub async fn provenance_report(sess: &SessionController, target: &RankSet) -> Re
     out.extend(lines);
     Ok(out.join("\n"))
 }
+
+/// Collapses identical disassembly listings across rank sets deterministically (`disas [N]`).
+pub fn format_disassembly_buckets(buckets: Vec<(RankSet, AggregatedPayload)>) -> String {
+    let mut merged: HashMap<Vec<String>, RankSet> = HashMap::new();
+    let mut errors: HashMap<String, RankSet> = HashMap::new();
+    for (rs, payload) in buckets {
+        match payload {
+            AggregatedPayload::Disassembly { lines } => {
+                merged
+                    .entry(lines)
+                    .and_modify(|acc| acc.union_assign(&rs))
+                    .or_insert(rs);
+            }
+            AggregatedPayload::Error { message } => {
+                errors
+                    .entry(message)
+                    .and_modify(|acc| acc.union_assign(&rs))
+                    .or_insert(rs);
+            }
+            _ => {}
+        }
+    }
+    let mut ordered: Vec<(u32, String)> = Vec::new();
+    for (lines, rs) in merged {
+        let min_r = rs.iter().next().unwrap_or(u32::MAX);
+        let body = if lines.is_empty() {
+            "  (no instructions)".to_string()
+        } else {
+            lines
+                .into_iter()
+                .map(|l| format!("  {l}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        ordered.push((min_r, format!("{}:\n{body}", format_rank_ranges(&rs))));
+    }
+    for (err, rs) in errors {
+        let min_r = rs.iter().next().unwrap_or(u32::MAX);
+        ordered.push((min_r, format!("{}: <error: {err}>", format_rank_ranges(&rs))));
+    }
+    ordered.sort_by_key(|(m, _)| *m);
+    if ordered.is_empty() {
+        return "(no active ranks disassembled)".into();
+    }
+    ordered
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Collapses register values across ranks, highlighting registers that differ (`regs [filter]`).
+pub fn format_registers_buckets(
+    buckets: Vec<(RankSet, AggregatedPayload)>,
+    filter: Option<&str>,
+) -> String {
+    let filter_lc = filter.map(|f| f.trim().to_ascii_lowercase());
+    let mut reg_order: Vec<String> = Vec::new();
+    let mut per_reg: HashMap<String, HashMap<String, RankSet>> = HashMap::new();
+    let mut errors: HashMap<String, RankSet> = HashMap::new();
+
+    let mut sorted = buckets;
+    sorted.sort_by_key(|(rs, _)| rs.iter().next().unwrap_or(u32::MAX));
+    for (rs, payload) in sorted {
+        match payload {
+            AggregatedPayload::Registers { regs } => {
+                for (name, val) in regs {
+                    if let Some(ref f) = filter_lc {
+                        if !name.to_ascii_lowercase().contains(f) {
+                            continue;
+                        }
+                    }
+                    if !per_reg.contains_key(&name) {
+                        reg_order.push(name.clone());
+                    }
+                    per_reg
+                        .entry(name)
+                        .or_default()
+                        .entry(val)
+                        .and_modify(|acc| acc.union_assign(&rs))
+                        .or_insert_with(|| rs.clone());
+                }
+            }
+            AggregatedPayload::Error { message } => {
+                errors
+                    .entry(message)
+                    .and_modify(|acc| acc.union_assign(&rs))
+                    .or_insert(rs);
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    for name in reg_order {
+        let Some(vals) = per_reg.remove(&name) else {
+            continue;
+        };
+        let mut by_rank: Vec<(u32, RankSet, String)> = vals
+            .into_iter()
+            .map(|(v, rs)| (rs.iter().next().unwrap_or(u32::MAX), rs, v))
+            .collect();
+        by_rank.sort_by_key(|(m, _, _)| *m);
+        if by_rank.len() == 1 {
+            let (_, rs, v) = &by_rank[0];
+            out.push(format!(
+                "  {name:<8} = {v}  {}",
+                format_rank_ranges(rs)
+            ));
+        } else {
+            out.push(format!("  {name:<8} (differs):"));
+            for (_, rs, v) in by_rank {
+                out.push(format!("    {}: {v}", format_rank_ranges(&rs)));
+            }
+        }
+    }
+    let mut err_lines: Vec<(u32, String)> = errors
+        .into_iter()
+        .map(|(e, rs)| {
+            (
+                rs.iter().next().unwrap_or(u32::MAX),
+                format!("{}: <error: {e}>", format_rank_ranges(&rs)),
+            )
+        })
+        .collect();
+    err_lines.sort_by_key(|(m, _)| *m);
+    for (_, l) in err_lines {
+        out.push(l);
+    }
+    if out.is_empty() {
+        return match filter {
+            Some(f) if !f.trim().is_empty() => format!("(no registers matched `{f}`)"),
+            _ => "(no registers reported)".into(),
+        };
+    }
+    out.join("\n")
+}

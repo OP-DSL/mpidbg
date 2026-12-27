@@ -28,8 +28,9 @@ Register `mpidbg mcp` as a stdio MCP server in Claude Code, Antigravity, Cursor,
 ```
 
 Available MCP tools:
-- `triage_run` — **always call first**; wraps `mpidbg --agent --json` and returns structured JSON (`outcome`, `primary_location`, `divergent_vars`, `divergent_globals`, `deadlock_summary`, `suggested_next_step`).
-- `session_start` / `session_exec` / `session_status` / `session_stop` — persistent background session over a private `0600` Unix socket (no relaunch per command).
+- `triage_run` — **always call first** on live MPI issues; wraps `mpidbg --agent --json` and returns structured JSON (`outcome`, `primary_location`, `divergent_vars`, `divergent_globals`, `deadlock_summary`, `suggested_next_step`).
+- `triage_core` — **always call first** for saved ELF core dumps; wraps `mpidbg --offline --agent --json core <exe> <cores...>` and returns the same structured JSON schema as `triage_run`.
+- `session_start` / `session_exec` / `session_status` / `session_stop` — persistent background session over a private `0600` Unix socket (pass `core: true` with `launch_argv: [exe, core_or_dir, ...]` for post-mortem core sessions).
 - `why_diverged` — high-signal LCA call-stack & variable/global divergence across ranks.
 - `deadlock` — MPI wait-for cycle, incomplete collective, and collective call-site/parameter mismatch report.
 

@@ -680,6 +680,58 @@ async fn execute_on_node(
             }
             out
         }
+        DownstreamCmd::Disassemble { count } => {
+            let mut out = Vec::new();
+            for r in ranks_vec {
+                match mgr.ensure_gdb_for_rank(r).await {
+                    Ok(g) => match g.disassemble_around_pc(count).await {
+                        Ok(lines) => out.push((
+                            RankSet::singleton(r),
+                            AggregatedPayload::Disassembly { lines },
+                        )),
+                        Err(e) => out.push((
+                            RankSet::singleton(r),
+                            AggregatedPayload::Error {
+                                message: e.to_string(),
+                            },
+                        )),
+                    },
+                    Err(e) => out.push((
+                        RankSet::singleton(r),
+                        AggregatedPayload::Error {
+                            message: format!("{e:#}"),
+                        },
+                    )),
+                }
+            }
+            out
+        }
+        DownstreamCmd::ReadRegisters => {
+            let mut out = Vec::new();
+            for r in ranks_vec {
+                match mgr.ensure_gdb_for_rank(r).await {
+                    Ok(g) => match g.read_registers().await {
+                        Ok(regs) => out.push((
+                            RankSet::singleton(r),
+                            AggregatedPayload::Registers { regs },
+                        )),
+                        Err(e) => out.push((
+                            RankSet::singleton(r),
+                            AggregatedPayload::Error {
+                                message: e.to_string(),
+                            },
+                        )),
+                    },
+                    Err(e) => out.push((
+                        RankSet::singleton(r),
+                        AggregatedPayload::Error {
+                            message: format!("{e:#}"),
+                        },
+                    )),
+                }
+            }
+            out
+        }
         DownstreamCmd::EvaluateExpr { expr } => {
             let mut out = Vec::new();
             for r in ranks_vec {

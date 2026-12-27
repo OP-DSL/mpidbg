@@ -65,7 +65,18 @@ pub enum UiAction {
     ShowMessageQueues,
     /// `H` / `F9`: fetch heap usage, sites, and GPU memory summary and open the overlay.
     ShowHeapView,
+    /// `D`: fetch disassembly around `$pc` and open the overlay.
+    ShowDisassembly,
+    /// `R`: fetch cross-rank registers and open the overlay.
+    ShowRegisters,
     Quit,
+}
+
+/// Interactive state of the Breakpoints & Watchpoints overlay (`B` / `F7`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BreakpointsOverlayState {
+    pub selected: usize,
+    pub scroll: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +151,9 @@ pub struct TuiAppState {
     pub breakpoints_by_file: HashMap<String, HashSet<u32>>,
     /// `(file_key, line)` -> breakpoint id, so gutter clicks on an existing `●` emit `delete <id>`.
     pub breakpoint_ids: HashMap<(String, u32), u32>,
+    /// Full list of active breakpoints/watchpoints/tracepoints/barrierpoints (`B` / `F7`).
+    pub breakpoints: Vec<mpidbg_protocol::BreakSpec>,
+    pub breakpoints_overlay: Option<BreakpointsOverlayState>,
 
     // Locals & Sparklines pane
     pub all_locals: Vec<CollapsedVar>,
@@ -154,6 +168,12 @@ pub struct TuiAppState {
     /// Open `H`/`F9` Memory / Heap overlay and its scroll offset.
     pub heap_overlay_view: Option<crate::snapshot::HeapOverlayView>,
     pub heap_overlay_scroll: usize,
+    /// Open `D` Disassembly overlay and its scroll offset.
+    pub disas_overlay_view: Option<crate::snapshot::DisasOverlayView>,
+    pub disas_overlay_scroll: usize,
+    /// Open `R` cross-rank Registers overlay and its scroll offset.
+    pub regs_overlay_view: Option<crate::snapshot::RegsOverlayView>,
+    pub regs_overlay_scroll: usize,
     /// Open Cross-Process Comparison modal (`v` in the Locals pane).
     pub compare: Option<crate::compare::CompareView>,
     /// Device focus `(Rank, Device, SM, Warp, Lane)` of focused GPU-stopped ranks (`WI-015`).
@@ -218,6 +238,8 @@ impl TuiAppState {
             faulting_lines_by_file: HashMap::new(),
             breakpoints_by_file: HashMap::new(),
             breakpoint_ids: HashMap::new(),
+            breakpoints: Vec::new(),
+            breakpoints_overlay: None,
             all_locals: Vec::new(),
             selected_local_idx: 0,
             local_stats: HashMap::new(),
@@ -225,6 +247,10 @@ impl TuiAppState {
             msgq_view: None,
             heap_overlay_view: None,
             heap_overlay_scroll: 0,
+            disas_overlay_view: None,
+            disas_overlay_scroll: 0,
+            regs_overlay_view: None,
+            regs_overlay_scroll: 0,
             compare: None,
             gpu_focus: Vec::new(),
             msgq_scroll: 0,
@@ -322,6 +348,14 @@ impl TuiAppState {
             self.heap_overlay_view = Some(v);
             self.heap_overlay_scroll = 0;
         }
+        if let Some(v) = snap.disas_overlay {
+            self.disas_overlay_view = Some(v);
+            self.disas_overlay_scroll = 0;
+        }
+        if let Some(v) = snap.regs_overlay {
+            self.regs_overlay_view = Some(v);
+            self.regs_overlay_scroll = 0;
+        }
 
         // Stopped-rank badges (`►N`) and faulting lines, keyed by normalized file basename.
         self.stopped_counts_by_file.clear();
@@ -351,6 +385,11 @@ impl TuiAppState {
 
         self.breakpoints_by_file.clear();
         self.breakpoint_ids.clear();
+        self.breakpoints = snap.breakpoints.clone();
+        if let Some(ov) = self.breakpoints_overlay.as_mut() {
+            let n = self.breakpoints.len();
+            ov.selected = if n == 0 { 0 } else { ov.selected.min(n - 1) };
+        }
         for bp in &snap.breakpoints {
             if let Some((fpart, lpart)) = bp.location.rsplit_once(':') {
                 if let Ok(ln) = lpart.trim().parse::<u32>() {
@@ -760,6 +799,136 @@ impl TuiAppState {
             return UiAction::None;
         }
 
+        // `B` / `F7` Breakpoints & Watchpoints overlay owns the keyboard while open.
+        if self.breakpoints_overlay.is_some() {
+            let len = self.breakpoints.len();
+            let selected = self
+                .breakpoints_overlay
+                .as_ref()
+                .map(|o| o.selected)
+                .unwrap_or(0);
+            match key.code {
+                KeyCode::Esc | KeyCode::F(7) | KeyCode::Char('q') | KeyCode::Char('B') => {
+                    self.breakpoints_overlay = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if let Some(ov) = self.breakpoints_overlay.as_mut() {
+                        ov.selected = ov.selected.saturating_sub(1);
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if len > 0 {
+                        if let Some(ov) = self.breakpoints_overlay.as_mut() {
+                            ov.selected = (ov.selected + 1).min(len - 1);
+                        }
+                    }
+                }
+                KeyCode::PageUp => {
+                    if let Some(ov) = self.breakpoints_overlay.as_mut() {
+                        ov.selected = ov.selected.saturating_sub(10);
+                    }
+                }
+                KeyCode::PageDown => {
+                    if len > 0 {
+                        if let Some(ov) = self.breakpoints_overlay.as_mut() {
+                            ov.selected = (ov.selected + 10).min(len - 1);
+                        }
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
+                    if let Some(bp) = self.breakpoints.get(selected) {
+                        let id = bp.id;
+                        return UiAction::ExecuteCommand(format!("delete {id}"));
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(bp) = self.breakpoints.get(selected).cloned() {
+                        if let Some((fpart, lpart)) = bp.location.rsplit_once(':') {
+                            if let Ok(ln) = lpart.trim().parse::<u32>() {
+                                self.breakpoints_overlay = None;
+                                self.jump_to_source(fpart.trim(), ln);
+                                self.active_pane = ActivePane::Source;
+                            }
+                        }
+                    }
+                }
+                KeyCode::Char('a') => {
+                    self.breakpoints_overlay = None;
+                    self.input_mode = InputMode::CommandInput;
+                    self.cmd_input = "break ".into();
+                }
+                KeyCode::Char('w') => {
+                    self.breakpoints_overlay = None;
+                    self.input_mode = InputMode::CommandInput;
+                    self.cmd_input = "watch ".into();
+                }
+                _ => {}
+            }
+            return UiAction::None;
+        }
+
+        // `D` Disassembly overlay owns the keyboard while open.
+        if self.disas_overlay_view.is_some() {
+            let len = self
+                .disas_overlay_view
+                .as_ref()
+                .map(|v| v.lines.len())
+                .unwrap_or(0);
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('D') => {
+                    self.disas_overlay_view = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.disas_overlay_scroll = self.disas_overlay_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.disas_overlay_scroll =
+                        (self.disas_overlay_scroll + 1).min(len.saturating_sub(1));
+                }
+                KeyCode::PageUp => {
+                    self.disas_overlay_scroll = self.disas_overlay_scroll.saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    self.disas_overlay_scroll =
+                        (self.disas_overlay_scroll + 10).min(len.saturating_sub(1));
+                }
+                KeyCode::Char('r') => return UiAction::ShowDisassembly,
+                _ => {}
+            }
+            return UiAction::None;
+        }
+
+        // `R` cross-rank Registers overlay owns the keyboard while open.
+        if self.regs_overlay_view.is_some() {
+            let len = self
+                .regs_overlay_view
+                .as_ref()
+                .map(|v| v.lines.len())
+                .unwrap_or(0);
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('R') => {
+                    self.regs_overlay_view = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.regs_overlay_scroll = self.regs_overlay_scroll.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.regs_overlay_scroll =
+                        (self.regs_overlay_scroll + 1).min(len.saturating_sub(1));
+                }
+                KeyCode::PageUp => {
+                    self.regs_overlay_scroll = self.regs_overlay_scroll.saturating_sub(10);
+                }
+                KeyCode::PageDown => {
+                    self.regs_overlay_scroll =
+                        (self.regs_overlay_scroll + 10).min(len.saturating_sub(1));
+                }
+                KeyCode::Char('r') => return UiAction::ShowRegisters,
+                _ => {}
+            }
+            return UiAction::None;
+        }
+
         // Normal-mode global shortcuts come from the (configurable) key map.
         if let Some(action) = self.keymap.lookup(&key) {
             // Locals-pane actions only apply there; elsewhere the key falls through.
@@ -882,6 +1051,15 @@ impl TuiAppState {
         match action {
             Action::MsgQueues => UiAction::ShowMessageQueues,
             Action::HeapView => UiAction::ShowHeapView,
+            Action::BreakpointsView => {
+                self.breakpoints_overlay = Some(BreakpointsOverlayState {
+                    selected: 0,
+                    scroll: 0,
+                });
+                UiAction::None
+            }
+            Action::DisassemblyView => UiAction::ShowDisassembly,
+            Action::RegistersView => UiAction::ShowRegisters,
             Action::RunToCursor => {
                 if let Some(fk) = &self.current_file_key {
                     UiAction::ExecuteCommand(format!("until {fk}:{}", self.cursor_line))

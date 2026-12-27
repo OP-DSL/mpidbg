@@ -106,4 +106,16 @@ grep -q 'SIGSEGV' "${W}/core_rep.md" || fail "missing SIGSEGV in agent digest" s
 grep -q 'crash_here' "${W}/core_rep.md" || fail "missing crash_here in agent digest" s3
 echo "  ok: --offline --agent produced md/json/html reports with SIGSEGV and crash_here"
 
+echo "=== Suite 4: mpidbg session start --core"
+SID="core-e2e-$$"
+timeout 60 ./target/debug/mpidbg session start --core --id "${SID}" -- "${W}/core_app" "${W}/cores" > "${W}/s4.out" 2>&1 || fail "session start --core failed" s4
+timeout 30 ./target/debug/mpidbg session exec --id "${SID}" "stree" >> "${W}/s4.out" 2>&1 || { ./target/debug/mpidbg session stop --id "${SID}" >/dev/null 2>&1 || true; fail "session exec stree failed" s4; }
+timeout 30 ./target/debug/mpidbg session exec --id "${SID}" "[3] disas 4" >> "${W}/s4.out" 2>&1 || { ./target/debug/mpidbg session stop --id "${SID}" >/dev/null 2>&1 || true; fail "session exec disas failed" s4; }
+timeout 30 ./target/debug/mpidbg session exec --id "${SID}" "[3] regs sp" >> "${W}/s4.out" 2>&1 || { ./target/debug/mpidbg session stop --id "${SID}" >/dev/null 2>&1 || true; fail "session exec regs failed" s4; }
+timeout 30 ./target/debug/mpidbg session stop --id "${SID}" >> "${W}/s4.out" 2>&1 || fail "session stop failed" s4
+grep -q 'crash_here' "${W}/s4.out" || fail "missing crash_here in session stree" s4
+grep -q '=>' "${W}/s4.out" || fail "missing => in session [3] disas 4" s4
+grep -Eq '(rsp|sp) +=' "${W}/s4.out" || fail "missing stack pointer in session [3] regs sp" s4
+echo "  ok: persistent core session stree, disas, regs, and stop verified"
+
 echo "=== Core-file triage E2E PASSED ==="

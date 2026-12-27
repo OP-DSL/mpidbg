@@ -22,7 +22,7 @@ Every component in this repository MUST adhere to four invariants:
    - Optional cluster plugins (`libompi_dbg_msgq.so`, `libpmix.so`, `libompd.so`) may **only** be loaded dynamically via runtime `dlopen()` with graceful fallback when absent.
 4. **Mid-Scale Simplicity, Exascale-Ready Data Structures:**
    - Default overlay topology is a **`K`-ary TCP/Unix tree (`K = 32`)**: for `<= 32` compute nodes (`~1,000–4,000` ranks), depth is `1` (direct coordinator $\leftrightarrow$ node daemon connections, trivial to operate and debug); above `32` nodes, internal node daemons forward and reduce subtrees automatically without changing wire messages.
-   - Every overlay link runs a fixed-size 3-flight mutual HMAC-SHA256 handshake (`PROTOCOL_VERSION = 6`) and directional per-frame HMAC-SHA256 authentication with sequence numbers before LZ4/bincode decoding (pure-Rust SHA-256/HMAC, zero OpenSSL dependency; see [`SECURITY.md`](../SECURITY.md)).
+   - Every overlay link runs a fixed-size 3-flight mutual HMAC-SHA256 handshake (`PROTOCOL_VERSION = 7`) with authenticated cipher mode negotiation, encrypting every frame by default with pure-Rust RFC 8439 ChaCha20-Poly1305 AEAD (`MPIDBG_OVERLAY_ENCRYPT=0` falls back to directional HMAC-SHA256 authentication only) before LZ4/bincode decoding — zero OpenSSL dependency (see [`SECURITY.md`](../SECURITY.md)).
    - All rank sets (`pset`) use compressed **`RoaringBitmap`** (`roaring` crate) from day one, and full execution coordinates carry `(JobId, Rank, ThreadId, GpuCoord)` so OpenMP, CUDA/ROCm warps/wavefronts, and multi-job comparisons require no protocol rewrite.
 
 ---

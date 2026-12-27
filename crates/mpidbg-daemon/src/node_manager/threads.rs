@@ -150,6 +150,44 @@ pub(super) async fn on_threads(
                 }
                 out.push((single, payload));
             }
+            DownstreamCmd::Disassemble { count } => {
+                if let Some((id, _, _, _)) = threads.first() {
+                    let saved = g.current_thread_id().await;
+                    if let Err(e) = g.select_thread(id).await {
+                        out.push(err(e.to_string()));
+                        continue;
+                    }
+                    let res = g.disassemble_around_pc(*count).await;
+                    if let Some(prev) = saved {
+                        let _ = g.select_thread(&prev).await;
+                    }
+                    match res {
+                        Ok(lines) => out.push((single, AggregatedPayload::Disassembly { lines })),
+                        Err(e) => out.push(err(e.to_string())),
+                    }
+                } else {
+                    out.push(err("no matching thread".into()));
+                }
+            }
+            DownstreamCmd::ReadRegisters => {
+                if let Some((id, _, _, _)) = threads.first() {
+                    let saved = g.current_thread_id().await;
+                    if let Err(e) = g.select_thread(id).await {
+                        out.push(err(e.to_string()));
+                        continue;
+                    }
+                    let res = g.read_registers().await;
+                    if let Some(prev) = saved {
+                        let _ = g.select_thread(&prev).await;
+                    }
+                    match res {
+                        Ok(regs) => out.push((single, AggregatedPayload::Registers { regs })),
+                        Err(e) => out.push(err(e.to_string())),
+                    }
+                } else {
+                    out.push(err("no matching thread".into()));
+                }
+            }
             DownstreamCmd::EvaluateExpr { .. } | DownstreamCmd::ListLocals => {
                 let saved = g.current_thread_id().await;
                 let mut values: Vec<(String, Result<Vec<LocalVarWire>, String>)> = Vec::new();

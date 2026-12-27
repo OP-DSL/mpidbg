@@ -195,6 +195,14 @@ pub enum DebugCommand {
         unit: ExamineUnit,
         expr: String,
     },
+    /// Disassemble `count` instructions starting at `$pc` (`disas [N]`).
+    Disassemble {
+        count: u32,
+    },
+    /// Inspect general-purpose registers across scoped ranks (`regs [filter]`, `info regs`).
+    Registers {
+        filter: Option<String>,
+    },
     /// Cross-rank statistics + sparkline (`stats x`, `compare x`).
     Stats {
         expr: String,
@@ -598,10 +606,17 @@ pub fn parse_debug_command(raw_line: &str) -> Result<Option<ScopedCommand>> {
                 }
             } else if sub.starts_with("rank") || sub.starts_with("proc") {
                 DebugCommand::Ranks
+            } else if sub.starts_with("reg") {
+                let filter = rest_raw
+                    .split_once(char::is_whitespace)
+                    .map(|(_, f)| f.trim())
+                    .filter(|f| !f.is_empty())
+                    .map(String::from);
+                DebugCommand::Registers { filter }
             } else if sub.starts_with("set") || sub.starts_with("pset") {
                 DebugCommand::ViewSet { name: None }
             } else {
-                bail!("Unknown `info` subcommand `{rest_raw}` (try `info break`, `info locals`, `info frame`, `info ranks`)");
+                bail!("Unknown `info` subcommand `{rest_raw}` (try `info break`, `info locals`, `info frame`, `info ranks`, `info regs`)");
             }
         }
         "frame" | "fr" => {
@@ -803,6 +818,27 @@ pub fn parse_debug_command(raw_line: &str) -> Result<Option<ScopedCommand>> {
             }
         }
         "locals" => DebugCommand::Locals,
+        "disas" | "disassemble" => {
+            let count = if rest_raw.is_empty() {
+                16u32
+            } else {
+                let n: u32 = rest_raw
+                    .parse()
+                    .with_context(|| format!("Usage: disas [N] (got `{rest_raw}`)"))?;
+                if n == 0 {
+                    bail!("Usage: disas [N] (N must be >= 1)");
+                }
+                n
+            };
+            DebugCommand::Disassemble { count }
+        }
+        "regs" | "registers" => DebugCommand::Registers {
+            filter: if rest_raw.is_empty() {
+                None
+            } else {
+                Some(rest_raw.to_string())
+            },
+        },
         "ranks" | "status" => DebugCommand::Ranks,
         "source" | "list" | "l" => DebugCommand::Source {
             spec: if rest_raw.is_empty() {

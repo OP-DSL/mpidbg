@@ -38,6 +38,10 @@ pub struct SessionSnapshot {
     pub msgq: Option<MsgQueueView>,
     /// `Some` when the memory/heap overlay was fetched (`H`/`F9`).
     pub heap_overlay: Option<HeapOverlayView>,
+    /// `Some` when the disassembly overlay was fetched (`D`).
+    pub disas_overlay: Option<DisasOverlayView>,
+    /// `Some` when the cross-rank registers overlay was fetched (`R`).
+    pub regs_overlay: Option<RegsOverlayView>,
     /// Device focus of focused ranks stopped in GPU code, grouped (`WI-015`).
     pub gpu: Vec<(RankSet, String)>,
 }
@@ -45,6 +49,18 @@ pub struct SessionSnapshot {
 /// Scrollable Memory / Heap overlay (`H` / `F9`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HeapOverlayView {
+    pub lines: Vec<String>,
+}
+
+/// Scrollable Disassembly overlay (`D`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DisasOverlayView {
+    pub lines: Vec<String>,
+}
+
+/// Scrollable cross-rank Registers overlay (`R`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RegsOverlayView {
     pub lines: Vec<String>,
 }
 
@@ -78,6 +94,10 @@ pub struct RefreshPlan {
     pub msgq: bool,
     /// Fetch `heap`, `heap sites`, and `heap gpu` for the Memory overlay (`H`/`F9`).
     pub heap_overlay: bool,
+    /// Fetch disassembly around `$pc` for the Disassembly overlay (`D`).
+    pub disas: bool,
+    /// Fetch cross-rank registers for the Registers overlay (`R`).
+    pub regs: bool,
 }
 
 impl RefreshPlan {
@@ -87,6 +107,8 @@ impl RefreshPlan {
         jump_to_stop: false,
         msgq: false,
         heap_overlay: false,
+        disas: false,
+        regs: false,
     };
     pub const FULL: Self = Self {
         stack_tree: true,
@@ -94,6 +116,8 @@ impl RefreshPlan {
         jump_to_stop: true,
         msgq: false,
         heap_overlay: false,
+        disas: false,
+        regs: false,
     };
     pub const MSGQ: Self = Self {
         stack_tree: false,
@@ -101,6 +125,8 @@ impl RefreshPlan {
         jump_to_stop: false,
         msgq: true,
         heap_overlay: false,
+        disas: false,
+        regs: false,
     };
     pub const HEAP_OVERLAY: Self = Self {
         stack_tree: false,
@@ -108,6 +134,26 @@ impl RefreshPlan {
         jump_to_stop: false,
         msgq: false,
         heap_overlay: true,
+        disas: false,
+        regs: false,
+    };
+    pub const DISAS: Self = Self {
+        stack_tree: false,
+        locals: false,
+        jump_to_stop: false,
+        msgq: false,
+        heap_overlay: false,
+        disas: true,
+        regs: false,
+    };
+    pub const REGS: Self = Self {
+        stack_tree: false,
+        locals: false,
+        jump_to_stop: false,
+        msgq: false,
+        heap_overlay: false,
+        disas: false,
+        regs: true,
     };
 
     pub fn merge(self, other: Self) -> Self {
@@ -117,6 +163,8 @@ impl RefreshPlan {
             jump_to_stop: self.jump_to_stop || other.jump_to_stop,
             msgq: self.msgq || other.msgq,
             heap_overlay: self.heap_overlay || other.heap_overlay,
+            disas: self.disas || other.disas,
+            regs: self.regs || other.regs,
         }
     }
 }
@@ -331,10 +379,49 @@ pub async fn capture_snapshot(engine: &CommandEngine, plan: RefreshPlan) -> Sess
         None
     };
 
+    let overlay_target = {
+        let t = focused.intersection(&live_stopped);
+        if t.is_empty() {
+            live_stopped.clone()
+        } else {
+            t
+        }
+    };
+    let disas_overlay = if plan.disas {
+        let lines = if overlay_target.is_empty() {
+            vec!["(no stopped ranks to disassemble)".into()]
+        } else {
+            let raw = sess.disassemble(&overlay_target, 24).await;
+            mpidbg_coord::command_engine::format_disassembly_buckets(raw)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        Some(DisasOverlayView { lines })
+    } else {
+        None
+    };
+    let regs_overlay = if plan.regs {
+        let lines = if overlay_target.is_empty() {
+            vec!["(no stopped ranks to inspect registers)".into()]
+        } else {
+            let raw = sess.read_registers(&overlay_target).await;
+            mpidbg_coord::command_engine::format_registers_buckets(raw, None)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        Some(RegsOverlayView { lines })
+    } else {
+        None
+    };
+
     SessionSnapshot {
         heap,
         msgq,
         heap_overlay,
+        disas_overlay,
+        regs_overlay,
         gpu,
         world_size,
         num_nodes: sess.coordinator().registered_nodes().len(),

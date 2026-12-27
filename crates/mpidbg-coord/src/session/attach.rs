@@ -10,6 +10,20 @@ fn same_host(a: &str, b: &str) -> bool {
     a == b || a.split('.').next() == b.split('.').next()
 }
 
+fn remote_encrypt_env_assignment() -> Option<String> {
+    let val = env::var(mpidbg_protocol::OVERLAY_ENCRYPT_ENV).ok()?;
+    let clean: String = val
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(format!("{}={clean}", mpidbg_protocol::OVERLAY_ENCRYPT_ENV))
+    }
+}
+
 /// Starts `mpidbg-daemon --attach-pbs-job ...` on `node`: directly if that is this node, else through `pbsdsh`
 /// (inside a PBS job, where the TM interface works) or `ssh`. Fire and forget: the daemon connects back by itself.
 fn spawn_pbs_node_daemon(
@@ -23,21 +37,27 @@ fn spawn_pbs_node_daemon(
     let mut run_args: Vec<String> = daemon_args.to_vec();
     run_args.extend(["--coord".into(), coord.to_string()]);
     let is_local = same_host(node, local_host);
+    let enc_env = remote_encrypt_env_assignment();
+    let enc_prefix = enc_env
+        .as_deref()
+        .map(|s| format!("{s} "))
+        .unwrap_or_default();
     let mut cmd = if is_local {
         let mut c = Command::new(daemon_bin);
         c.args(&run_args).env(AUTH_TOKEN_ENV, auth_token_hex);
         c
     } else if env::var_os("PBS_JOBID").is_some() && which_in_path("pbsdsh") {
         let mut c = Command::new("pbsdsh");
-        c.args(["-h", node, "env", "MPIDBG_INTERNAL_DAEMON=1"])
-            .arg(daemon_bin)
-            .args(&run_args)
-            .arg("--auth-token-stdin");
+        c.args(["-h", node, "env", "MPIDBG_INTERNAL_DAEMON=1"]);
+        if let Some(ref e) = enc_env {
+            c.arg(e);
+        }
+        c.arg(daemon_bin).args(&run_args).arg("--auth-token-stdin");
         c
     } else {
         let mut c = Command::new("ssh");
         c.args(["-o", "BatchMode=yes", node]).arg(format!(
-            "MPIDBG_INTERNAL_DAEMON=1 {} {} --auth-token-stdin",
+            "{enc_prefix}MPIDBG_INTERNAL_DAEMON=1 {} {} --auth-token-stdin",
             daemon_bin.display(),
             run_args.join(" ")
         ));
@@ -190,6 +210,9 @@ impl SessionController {
                 if let Ok(Some(status)) = ch.try_wait() {
                     if !status.success() && !ssh_fallback_triggered {
                         ssh_fallback_triggered = true;
+                        let enc_prefix = remote_encrypt_env_assignment()
+                            .map(|s| format!("{s} "))
+                            .unwrap_or_default();
                         for node in &nodes {
                             if let Ok(mut ssh_ch) = Command::new("ssh")
                                 .args([
@@ -197,7 +220,7 @@ impl SessionController {
                                     "BatchMode=yes",
                                     node,
                                     &format!(
-                                        "MPIDBG_INTERNAL_DAEMON=1 {} {} --coord {} --auth-token-stdin",
+                                        "{enc_prefix}MPIDBG_INTERNAL_DAEMON=1 {} {} --coord {} --auth-token-stdin",
                                         daemon_bin.display(),
                                         daemon_args.join(" "),
                                         coord_addr_str

@@ -118,6 +118,81 @@ impl Filter {
     }
 }
 
+/// One axis of a strided sub-region slice (`start:stop:step`), Python/NumPy style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SliceRange {
+    pub start: Option<usize>,
+    pub stop: Option<usize>,
+    pub step: usize,
+}
+
+impl SliceRange {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = s.trim().split(':').collect();
+        if parts.is_empty() || parts.len() > 3 {
+            return Err(format!("bad slice range `{s}` (expected [start]:[stop][:step])"));
+        }
+        let parse_opt = |tok: &str, name: &str| -> Result<Option<usize>, String> {
+            let t = tok.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                t.parse::<usize>()
+                    .map(Some)
+                    .map_err(|_| format!("bad slice {name} `{t}` in `{s}`"))
+            }
+        };
+        let start = parse_opt(parts[0], "start")?;
+        let stop = if parts.len() >= 2 {
+            parse_opt(parts[1], "stop")?
+        } else {
+            return Err(format!(
+                "bad slice range `{s}` (expected [start]:[stop][:step])"
+            ));
+        };
+        let step = if parts.len() == 3 {
+            parse_opt(parts[2], "step")?.unwrap_or(1)
+        } else {
+            1
+        };
+        if step == 0 {
+            return Err(format!("slice step cannot be 0 in `{s}`"));
+        }
+        Ok(Self { start, stop, step })
+    }
+
+    fn resolve(self, dim: usize, axis: usize) -> Result<Vec<usize>, String> {
+        let start = self.start.unwrap_or(0);
+        let stop = self.stop.unwrap_or(dim);
+        if start >= dim {
+            return Err(format!(
+                "slice start {start} out of bounds for axis {axis} of length {dim}"
+            ));
+        }
+        if stop > dim {
+            return Err(format!(
+                "slice stop {stop} out of bounds for axis {axis} of length {dim}"
+            ));
+        }
+        if start >= stop {
+            return Err(format!(
+                "slice {start}:{stop}:{} on axis {axis} is empty",
+                self.step
+            ));
+        }
+        Ok((start..stop).step_by(self.step).collect())
+    }
+}
+
+/// Summary metrics for an element-wise difference between two global arrays (`diff=<expr2>`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiffStats {
+    pub max_abs: f64,
+    pub max_abs_idx: Vec<usize>,
+    pub l2_norm: f64,
+    pub nonzero: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArraySpec {
     pub expr: String,
@@ -130,6 +205,10 @@ pub struct ArraySpec {
     pub filter: Option<Filter>,
     /// Slice index along the last dimension for 3-D arrays.
     pub slice: Option<usize>,
+    /// Optional per-axis strided sub-region slice (`sub=r0:r1[:s],c0:c1[:s]`).
+    pub sub: Option<Vec<SliceRange>>,
+    /// Optional second expression to subtract element-wise (`diff=<expr2>`).
+    pub diff: Option<String>,
     pub save: Option<PathBuf>,
     pub view: View,
 }
@@ -202,6 +281,8 @@ impl ArraySpec {
             fortran: false,
             filter: None,
             slice: None,
+            sub: None,
+            diff: None,
             save: None,
             view: View::Heat,
         };
@@ -244,6 +325,17 @@ impl ArraySpec {
                 }
                 "where" => spec.filter = Some(Filter::parse(v)?),
                 "slice" => spec.slice = Some(v.parse().map_err(|_| format!("bad slice `{v}`"))?),
+                "sub" | "roi" | "range" => {
+                    let parsed: Result<Vec<SliceRange>, String> =
+                        v.split(',').map(SliceRange::parse).collect();
+                    spec.sub = Some(parsed?);
+                }
+                "diff" => {
+                    if v.trim().is_empty() {
+                        return Err("diff=<expr> requires a non-empty expression".into());
+                    }
+                    spec.diff = Some(v.to_string());
+                }
                 "save" => spec.save = Some(PathBuf::from(v)),
                 "view" => {
                     spec.view = match v {
@@ -273,6 +365,15 @@ impl ArraySpec {
                 "local block {:?} has no interior after stripping halo={}",
                 spec.local, spec.halo
             ));
+        }
+        if let Some(ref sub) = spec.sub {
+            if sub.len() != spec.local.len() {
+                return Err(format!(
+                    "sub= must list {} slice range(s) (one per dimension), got {}",
+                    spec.local.len(),
+                    sub.len()
+                ));
+            }
         }
         Ok(spec)
     }
@@ -410,6 +511,98 @@ impl Global {
             }
         }
         s
+    }
+
+    /// Extracts a strided sub-region along every axis (`sub=r0:r1[:s],c0:c1[:s]`).
+    pub fn subslice(&self, ranges: &[SliceRange]) -> Result<Global, String> {
+        if ranges.len() != self.shape.len() {
+            return Err(format!(
+                "sub= has {} range(s), array has {} dimension(s)",
+                ranges.len(),
+                self.shape.len()
+            ));
+        }
+        let mut axes = Vec::with_capacity(ranges.len());
+        for (axis, (r, &dim)) in ranges.iter().zip(self.shape.iter()).enumerate() {
+            axes.push(r.resolve(dim, axis)?);
+        }
+        let new_shape: Vec<usize> = axes.iter().map(Vec::len).collect();
+        let total: usize = new_shape.iter().product();
+        let mut out = Vec::with_capacity(total);
+        let nd = self.shape.len();
+        let mut idx = vec![0usize; nd];
+        'cells: loop {
+            let mut src_off = 0usize;
+            for d in 0..nd {
+                src_off = src_off * self.shape[d] + axes[d][idx[d]];
+            }
+            out.push(self.data[src_off]);
+            for d in (0..nd).rev() {
+                idx[d] += 1;
+                if idx[d] < new_shape[d] {
+                    continue 'cells;
+                }
+                idx[d] = 0;
+            }
+            break;
+        }
+        Ok(Global {
+            shape: new_shape,
+            data: out,
+            missing_blocks: self.missing_blocks,
+        })
+    }
+
+    /// Computes element-wise `self - other` along with max-abs difference, coordinates, and L2 norm.
+    pub fn diff(&self, other: &Global) -> Result<(Global, DiffStats), String> {
+        if self.shape != other.shape {
+            return Err(format!(
+                "cannot diff arrays of different shapes: {:?} vs {:?}",
+                self.shape, other.shape
+            ));
+        }
+        let mut data = Vec::with_capacity(self.data.len());
+        let mut max_abs = -1.0f64;
+        let mut max_flat = 0usize;
+        let mut sum_sq = 0.0f64;
+        let mut nonzero = 0usize;
+        for (i, (&a, &b)) in self.data.iter().zip(other.data.iter()).enumerate() {
+            let d = a - b;
+            data.push(d);
+            let ad = d.abs();
+            if d != 0.0 {
+                nonzero += 1;
+            }
+            if d.is_finite() {
+                sum_sq += d * d;
+            }
+            if ad > max_abs || (d.is_nan() && !max_abs.is_nan()) {
+                max_abs = ad;
+                max_flat = i;
+            }
+        }
+        if max_abs < 0.0 {
+            max_abs = 0.0;
+        }
+        let mut rem = max_flat;
+        let mut max_abs_idx = vec![0usize; self.shape.len()];
+        for d in (0..self.shape.len()).rev() {
+            max_abs_idx[d] = rem % self.shape[d];
+            rem /= self.shape[d];
+        }
+        Ok((
+            Global {
+                shape: self.shape.clone(),
+                data,
+                missing_blocks: self.missing_blocks.max(other.missing_blocks),
+            },
+            DiffStats {
+                max_abs,
+                max_abs_idx,
+                l2_norm: sum_sq.sqrt(),
+                nonzero,
+            },
+        ))
     }
 
     /// Global indices of the first `limit` cells matching `filter`.
@@ -702,5 +895,57 @@ mod tests {
         assert!(ArraySpec::parse("u local=2x2 halo=1 grid=2x2").is_err());
         assert!(ArraySpec::parse("u grid=2x2").is_err());
         assert!(Filter::parse("$val ~ 3").is_err());
+    }
+
+    #[test]
+    fn subslice_and_diff_work_for_2d_and_3d_arrays() {
+        let (spec, bl) = blocks(false);
+        let g = stitch(&spec, &[2, 2], &bl).unwrap(); // 6x8: g[i][j] = 100*i + j
+
+        let s = ArraySpec::parse("u local=5x6 halo=1 grid=2x2 sub=1:5:2,2:7:2").unwrap();
+        let sub = g.subslice(s.sub.as_ref().unwrap()).unwrap();
+        assert_eq!(sub.shape, vec![2, 3]);
+        assert_eq!(sub.data, vec![102.0, 104.0, 106.0, 302.0, 304.0, 306.0]);
+
+        let open = [
+            SliceRange::parse("::2").unwrap(),
+            SliceRange::parse("6:").unwrap(),
+        ];
+        let sub2 = g.subslice(&open).unwrap();
+        assert_eq!(sub2.shape, vec![3, 2]);
+        assert_eq!(sub2.data, vec![6.0, 7.0, 206.0, 207.0, 406.0, 407.0]);
+
+        // 3D subslice
+        let g3 = Global {
+            shape: vec![2, 2, 3],
+            data: (0..12).map(|x| x as f64).collect(),
+            missing_blocks: 0,
+        };
+        let s3 = [
+            SliceRange::parse(":").unwrap(),
+            SliceRange::parse("1:2").unwrap(),
+            SliceRange::parse("0:3:2").unwrap(),
+        ];
+        let sub3 = g3.subslice(&s3).unwrap();
+        assert_eq!(sub3.shape, vec![2, 1, 2]);
+        assert_eq!(sub3.data, vec![3.0, 5.0, 9.0, 11.0]);
+
+        // Error cases
+        assert!(SliceRange::parse("0:2:0").is_err());
+        assert!(ArraySpec::parse("u local=5x6 grid=2x2 sub=0:2").is_err());
+        assert!(g.subslice(&[SliceRange::parse("10:12").unwrap(), SliceRange::parse(":").unwrap()]).is_err());
+
+        // Element-wise diff
+        let mut other = g.clone();
+        other.data[2 * 8 + 5] -= 3.0; // delta +3 at (2, 5)
+        other.data[0] += 4.0; // delta -4 at (0, 0)
+        let (dg, stats) = g.diff(&other).unwrap();
+        assert_eq!(dg.shape, g.shape);
+        assert_eq!(stats.max_abs, 4.0);
+        assert_eq!(stats.max_abs_idx, vec![0, 0]);
+        assert_eq!(stats.nonzero, 2);
+        assert!((stats.l2_norm - 5.0).abs() < 1e-12);
+
+        assert!(g.diff(&g3).is_err());
     }
 }

@@ -11,10 +11,13 @@ use tokio_util::codec::{Decoder, Encoder};
 
 pub mod security;
 pub use security::{
-    auth_token_from_env, constant_time_eq, decode_auth_token, derive_overlay_session_keys,
-    encode_auth_token, generate_auth_token, hmac_sha256, overlay_client_tag, overlay_frame_mac,
-    overlay_server_tag, sha256, AUTH_TOKEN_ENV, OVERLAY_CLIENT_AUTH_LEN, OVERLAY_CLIENT_HELLO_LEN,
-    OVERLAY_HANDSHAKE_MAGIC, OVERLAY_SERVER_HELLO_LEN, RUNTIME_DIR_ENV,
+    auth_token_from_env, chacha20_poly1305_open, chacha20_poly1305_seal, constant_time_eq,
+    constant_time_eq_slice, decode_auth_token, derive_overlay_session_keys,
+    derive_overlay_session_secrets, encode_auth_token, generate_auth_token, hmac_sha256,
+    overlay_client_tag, overlay_frame_mac, overlay_frame_nonce, overlay_server_tag, sha256,
+    AEAD_TAG_LEN, AUTH_TOKEN_ENV, OVERLAY_CLIENT_AUTH_LEN, OVERLAY_CLIENT_HELLO_LEN,
+    OVERLAY_ENCRYPT_ENV, OVERLAY_HANDSHAKE_MAGIC, OVERLAY_SERVER_HELLO_LEN, OverlayCipherMode,
+    OverlaySessionSecrets, RUNTIME_DIR_ENV,
 };
 #[cfg(unix)]
 pub use security::{
@@ -29,6 +32,9 @@ pub use security::{
 /// misdecode every later message instead of failing. The join handshake rejects a mismatched version, so any wire
 /// change must bump this (see `wire_layout_is_pinned_to_protocol_version`).
 ///
+/// - 7: RFC 8439 ChaCha20-Poly1305 AEAD overlay payload encryption on by default with
+///   authenticated mode negotiation (`WI-118`, `OVERLAY_CLIENT_HELLO_LEN = 45`), plus
+///   `DownstreamCmd::{Disassemble, ReadRegisters}` and `AggregatedPayload::{Disassembly, Registers}`.
 /// - 6: `AggregatedPayload::Notice` appended for user-visible daemon notices (e.g. non-`x86_64`
 ///   GDB fallback, `WI-098`).
 /// - 5: Mutual HMAC-SHA256 challenge-response handshake and per-frame HMAC-SHA256 authentication
@@ -37,7 +43,7 @@ pub use security::{
 /// - 3: Phase 8 memory debugging (`AggregatedPayload::PointerInfo` inserted before `SanitizerReport`,
 ///   `StopReason::HeapError` before `Unknown`, two new `HeapSampleWire` fields, new `DownstreamCmd`s).
 /// - 2: first versioned layout.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Maximum permitted wire frame payload (`64 MiB`) to guard against corrupt stream lengths.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -47,6 +53,7 @@ pub const LZ4_COMPRESS_THRESHOLD: usize = 256;
 
 const FLAG_NONE: u8 = 0x00;
 const FLAG_LZ4: u8 = 0x01;
+const FLAG_AEAD: u8 = 0x02;
 
 /// Identifies a distinct parallel job instance (enables multi-job comparative debugging in Phase 3).
 pub type JobId = u16;
@@ -65,8 +72,10 @@ pub enum ProtocolError {
     FrameTooLarge(usize),
     #[error("LZ4 decompression failed: {0}")]
     Lz4Decompress(String),
-    #[error("Frame authentication failed (invalid HMAC tag or sequence number)")]
+    #[error("Frame authentication failed (invalid tag, cipher flag, or sequence number)")]
     InvalidMac,
+    #[error("Overlay frame sequence counter exhausted")]
+    NonceExhausted,
     #[error("Serialization error: {0}")]
     Bincode(#[from] bincode::Error),
 }
@@ -1080,6 +1089,12 @@ pub enum DownstreamCmd {
     EnableHeapTracking {
         check_spec: Option<String>,
     },
+    /// Disassemble `count` instructions starting at `$pc` (`disas [N]`).
+    Disassemble {
+        count: u32,
+    },
+    /// Read general-purpose registers from the current frame (`regs [filter]`).
+    ReadRegisters,
 }
 
 /// One step of the differential run's function tracing, applied to the stopped ranks of a node.
@@ -1217,6 +1232,14 @@ pub enum AggregatedPayload {
     Notice {
         message: String,
     },
+    /// Disassembled instruction lines starting at `$pc` (`disas [N]`).
+    Disassembly {
+        lines: Vec<String>,
+    },
+    /// Register `(name, formatted_value)` pairs from `info registers` (`regs [filter]`).
+    Registers {
+        regs: Vec<(String, String)>,
+    },
 }
 
 /// Top-level wire message sent between tree nodes (`mpidbg-coord` <-> `mpidbg-daemon`).
@@ -1265,18 +1288,46 @@ pub enum WireMessage {
     },
 }
 
-/// Length-delimited (`u32` BE + `u8` compression flag + optional trailing 32-byte HMAC-SHA256)
-/// `tokio` codec for `WireMessage` (`WI-101`).
+#[derive(Default, Clone)]
+enum CodecMode {
+    #[default]
+    Plain,
+    HmacSha256 {
+        key: [u8; 32],
+        seq: u64,
+    },
+    AeadChaCha20Poly1305 {
+        key: [u8; 32],
+        iv: [u8; 12],
+        seq: u64,
+    },
+}
+
+fn aead_frame_aad(seq: u64, body_len: usize, flag: u8) -> [u8; 13] {
+    let mut aad = [0u8; 13];
+    aad[..8].copy_from_slice(&seq.to_be_bytes());
+    aad[8..12].copy_from_slice(&(body_len as u32).to_be_bytes());
+    aad[12] = flag;
+    aad
+}
+
+/// Length-delimited (`u32` BE + `u8` flag + payload + optional trailing 16-byte Poly1305 tag or
+/// 32-byte HMAC-SHA256 tag) `tokio` codec for `WireMessage` (`WI-101`, `WI-118`).
 #[derive(Default, Clone)]
 pub struct MpidbgFrameCodec {
-    tx_mac: Option<([u8; 32], u64)>,
-    rx_mac: Option<([u8; 32], u64)>,
+    tx: CodecMode,
+    rx: CodecMode,
 }
 
 impl fmt::Debug for MpidbgFrameCodec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mode = match self.tx {
+            CodecMode::Plain => "plain",
+            CodecMode::HmacSha256 { .. } => "authenticated",
+            CodecMode::AeadChaCha20Poly1305 { .. } => "encrypted",
+        };
         f.debug_struct("MpidbgFrameCodec")
-            .field("authenticated", &self.tx_mac.is_some())
+            .field("mode", &mode)
             .finish()
     }
 }
@@ -1285,8 +1336,35 @@ impl MpidbgFrameCodec {
     /// Builds an authenticated codec using directional HMAC-SHA256 keys (`WI-101`).
     pub fn authenticated(tx_key: [u8; 32], rx_key: [u8; 32]) -> Self {
         Self {
-            tx_mac: Some((tx_key, 0)),
-            rx_mac: Some((rx_key, 0)),
+            tx: CodecMode::HmacSha256 {
+                key: tx_key,
+                seq: 0,
+            },
+            rx: CodecMode::HmacSha256 {
+                key: rx_key,
+                seq: 0,
+            },
+        }
+    }
+
+    /// Builds an encrypted and authenticated codec using RFC 8439 ChaCha20-Poly1305 (`WI-118`).
+    pub fn encrypted(
+        tx_key: [u8; 32],
+        tx_iv: [u8; 12],
+        rx_key: [u8; 32],
+        rx_iv: [u8; 12],
+    ) -> Self {
+        Self {
+            tx: CodecMode::AeadChaCha20Poly1305 {
+                key: tx_key,
+                iv: tx_iv,
+                seq: 0,
+            },
+            rx: CodecMode::AeadChaCha20Poly1305 {
+                key: rx_key,
+                iv: rx_iv,
+                seq: 0,
+            },
         }
     }
 }
@@ -1296,7 +1374,7 @@ impl Encoder<WireMessage> for MpidbgFrameCodec {
 
     fn encode(&mut self, item: WireMessage, dst: &mut BytesMut) -> Result<(), Self::Error> {
         let raw = bincode::serialize(&item)?;
-        let (flag, body) = if raw.len() >= LZ4_COMPRESS_THRESHOLD {
+        let (mut flag, mut body) = if raw.len() >= LZ4_COMPRESS_THRESHOLD {
             (FLAG_LZ4, lz4_flex::compress_prepend_size(&raw))
         } else {
             (FLAG_NONE, raw)
@@ -1304,15 +1382,37 @@ impl Encoder<WireMessage> for MpidbgFrameCodec {
         if body.len() > MAX_FRAME_BYTES {
             return Err(ProtocolError::FrameTooLarge(body.len()));
         }
-        let mac_len = if self.tx_mac.is_some() { 32 } else { 0 };
-        dst.reserve(5 + body.len() + mac_len);
-        dst.put_u32(body.len() as u32);
-        dst.put_u8(flag);
-        dst.extend_from_slice(&body);
-        if let Some((ref key, ref mut seq)) = self.tx_mac {
-            let tag = overlay_frame_mac(key, *seq, flag, &body);
-            *seq = seq.wrapping_add(1);
-            dst.extend_from_slice(&tag);
+        match &mut self.tx {
+            CodecMode::Plain => {
+                dst.reserve(5 + body.len());
+                dst.put_u32(body.len() as u32);
+                dst.put_u8(flag);
+                dst.extend_from_slice(&body);
+            }
+            CodecMode::HmacSha256 { key, seq } => {
+                dst.reserve(5 + body.len() + 32);
+                dst.put_u32(body.len() as u32);
+                dst.put_u8(flag);
+                dst.extend_from_slice(&body);
+                let tag = overlay_frame_mac(key, *seq, flag, &body);
+                *seq = seq.wrapping_add(1);
+                dst.extend_from_slice(&tag);
+            }
+            CodecMode::AeadChaCha20Poly1305 { key, iv, seq } => {
+                if *seq == u64::MAX {
+                    return Err(ProtocolError::NonceExhausted);
+                }
+                flag |= FLAG_AEAD;
+                let aad = aead_frame_aad(*seq, body.len(), flag);
+                let nonce = overlay_frame_nonce(iv, *seq);
+                let tag = chacha20_poly1305_seal(key, &nonce, &aad, &mut body);
+                *seq += 1;
+                dst.reserve(5 + body.len() + AEAD_TAG_LEN);
+                dst.put_u32(body.len() as u32);
+                dst.put_u8(flag);
+                dst.extend_from_slice(&body);
+                dst.extend_from_slice(&tag);
+            }
         }
         Ok(())
     }
@@ -1330,24 +1430,55 @@ impl Decoder for MpidbgFrameCodec {
         if body_len > MAX_FRAME_BYTES {
             return Err(ProtocolError::FrameTooLarge(body_len));
         }
-        let mac_len = if self.rx_mac.is_some() { 32 } else { 0 };
-        let total = 5 + body_len + mac_len;
+        let tag_len = match self.rx {
+            CodecMode::Plain => 0,
+            CodecMode::HmacSha256 { .. } => 32,
+            CodecMode::AeadChaCha20Poly1305 { .. } => AEAD_TAG_LEN,
+        };
+        let total = 5 + body_len + tag_len;
         if src.len() < total {
             src.reserve(total - src.len());
             return Ok(None);
         }
         let flag = src[4];
         src.advance(5);
-        let payload = src.split_to(body_len);
-        if let Some((ref key, ref mut seq)) = self.rx_mac {
-            let tag_bytes = src.split_to(32);
-            let mut got = [0u8; 32];
-            got.copy_from_slice(&tag_bytes);
-            let expected = overlay_frame_mac(key, *seq, flag, &payload);
-            if !constant_time_eq(&expected, &got) {
-                return Err(ProtocolError::InvalidMac);
+        let mut payload = src.split_to(body_len);
+        match &mut self.rx {
+            CodecMode::Plain => {
+                if (flag & FLAG_AEAD) != 0 {
+                    return Err(ProtocolError::InvalidMac);
+                }
             }
-            *seq = seq.wrapping_add(1);
+            CodecMode::HmacSha256 { key, seq } => {
+                let tag_bytes = src.split_to(32);
+                if (flag & FLAG_AEAD) != 0 {
+                    return Err(ProtocolError::InvalidMac);
+                }
+                let mut got = [0u8; 32];
+                got.copy_from_slice(&tag_bytes);
+                let expected = overlay_frame_mac(key, *seq, flag, &payload);
+                if !constant_time_eq(&expected, &got) {
+                    return Err(ProtocolError::InvalidMac);
+                }
+                *seq = seq.wrapping_add(1);
+            }
+            CodecMode::AeadChaCha20Poly1305 { key, iv, seq } => {
+                let tag_bytes = src.split_to(AEAD_TAG_LEN);
+                if *seq == u64::MAX {
+                    return Err(ProtocolError::NonceExhausted);
+                }
+                if (flag & FLAG_AEAD) == 0 {
+                    return Err(ProtocolError::InvalidMac);
+                }
+                let mut got = [0u8; AEAD_TAG_LEN];
+                got.copy_from_slice(&tag_bytes);
+                let aad = aead_frame_aad(*seq, body_len, flag);
+                let nonce = overlay_frame_nonce(iv, *seq);
+                if !chacha20_poly1305_open(key, &nonce, &aad, &mut payload, &got) {
+                    return Err(ProtocolError::InvalidMac);
+                }
+                *seq += 1;
+            }
         }
         let raw_bytes = if (flag & FLAG_LZ4) != 0 {
             lz4_flex::decompress_size_prepended(&payload)
@@ -1372,12 +1503,20 @@ mod tests {
             let bytes = bincode::serialize(v).expect("serialize");
             u32::from_le_bytes(bytes[..4].try_into().expect("tag"))
         }
-        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(PROTOCOL_VERSION, 7);
         assert_eq!(
             tag(&AggregatedPayload::Notice {
                 message: String::new()
             }),
             22
+        );
+        assert_eq!(
+            tag(&AggregatedPayload::Disassembly { lines: Vec::new() }),
+            23
+        );
+        assert_eq!(
+            tag(&AggregatedPayload::Registers { regs: Vec::new() }),
+            24
         );
         // AggregatedPayload (replies): PointerInfo sits between HeapSample (12) and SanitizerReport (14).
         assert_eq!(tag(&AggregatedPayload::Ack), 1);
@@ -1412,6 +1551,8 @@ mod tests {
             tag(&DownstreamCmd::EnableHeapTracking { check_spec: None }),
             26
         );
+        assert_eq!(tag(&DownstreamCmd::Disassemble { count: 16 }), 27);
+        assert_eq!(tag(&DownstreamCmd::ReadRegisters), 28);
     }
 
     #[test]
@@ -1534,5 +1675,140 @@ mod tests {
 
         // Untampered frame 2 at sequence position 2 still succeeds.
         assert_eq!(server.decode(&mut wire2).unwrap(), Some(m2));
+    }
+
+    #[test]
+    fn wi118_encrypted_codec_roundtrip_confidentiality_and_tamper_rejection() {
+        let tok = [0xa5u8; 32];
+        let s = derive_overlay_session_secrets(
+            &tok,
+            OverlayCipherMode::AeadChaCha20Poly1305,
+            &[0x10u8; 32],
+            &[0x20u8; 32],
+        );
+        let mut client = MpidbgFrameCodec::encrypted(s.c2s_key, s.c2s_iv, s.s2c_key, s.s2c_iv);
+        let mut server = MpidbgFrameCodec::encrypted(s.s2c_key, s.s2c_iv, s.c2s_key, s.c2s_iv);
+
+        let secret = "SENSITIVE_MPI_SECRET_VALUE";
+        let m1 = WireMessage::Report {
+            request_id: Some(7),
+            buckets: vec![(
+                RankSet::singleton(0),
+                AggregatedPayload::EvalResult {
+                    expr: "pw".into(),
+                    value: secret.into(),
+                },
+            )],
+        };
+        let frames: Vec<StackFrameWire> = (0..20)
+            .map(|lvl| StackFrameWire {
+                level: lvl,
+                addr: 0x500000 + (lvl as u64) * 16,
+                func: format!("secret_kernel_{lvl}"),
+                file: Some("secret.c".into()),
+                fullname: Some("/home/user/secret.c".into()),
+                line: Some(10 + lvl),
+            })
+            .collect();
+        let m2 = WireMessage::Report {
+            request_id: Some(8),
+            buckets: vec![(
+                RankSet::from_range(0, 63),
+                AggregatedPayload::StackTrace { frames },
+            )],
+        };
+
+        let mut wire1 = BytesMut::new();
+        let mut wire2 = BytesMut::new();
+        client.encode(m1.clone(), &mut wire1).unwrap();
+        client.encode(m2.clone(), &mut wire2).unwrap();
+
+        // Confidentiality: plaintext bytes must never appear in encrypted wire output.
+        assert!(
+            !wire1
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
+            "AEAD wire frame leaked plaintext secret"
+        );
+        assert!(
+            !wire2
+                .windows(b"secret_kernel".len())
+                .any(|w| w == b"secret_kernel"),
+            "AEAD compressed wire frame leaked plaintext symbol"
+        );
+
+        // Streamed chunk-by-chunk decode of frame 1 succeeds.
+        let copy1 = wire1.clone();
+        let mut recv = BytesMut::new();
+        let mut out = None;
+        for chunk in wire1.chunks(13) {
+            recv.extend_from_slice(chunk);
+            if let Some(m) = server.decode(&mut recv).unwrap() {
+                out = Some(m);
+            }
+        }
+        assert_eq!(out, Some(m1));
+
+        // Replay of frame 1 at seq 1 fails.
+        let mut replay = copy1.clone();
+        assert!(matches!(
+            server.decode(&mut replay),
+            Err(ProtocolError::InvalidMac)
+        ));
+
+        // Flipping flag byte, ciphertext byte, or Poly1305 tag byte all fail before decode.
+        let mut bad_flag = wire2.clone();
+        bad_flag[4] ^= FLAG_LZ4;
+        assert!(matches!(
+            server.decode(&mut bad_flag),
+            Err(ProtocolError::InvalidMac)
+        ));
+        let mut bad_ct = wire2.clone();
+        bad_ct[7] ^= 0x01;
+        assert!(matches!(
+            server.decode(&mut bad_ct),
+            Err(ProtocolError::InvalidMac)
+        ));
+        let mut bad_tag = wire2.clone();
+        let last = bad_tag.len() - 1;
+        bad_tag[last] ^= 0x80;
+        assert!(matches!(
+            server.decode(&mut bad_tag),
+            Err(ProtocolError::InvalidMac)
+        ));
+
+        // Untampered frame 2 at seq 1 still succeeds.
+        assert_eq!(server.decode(&mut wire2).unwrap(), Some(m2));
+
+        // Mode mismatch: encrypted frame rejected by authenticated-only codec and vice versa.
+        let mut hmac_only = MpidbgFrameCodec::authenticated(s.s2c_key, s.c2s_key);
+        let mut enc_copy = copy1;
+        assert!(matches!(
+            hmac_only.decode(&mut enc_copy),
+            Err(ProtocolError::InvalidMac)
+        ));
+        let mut hmac_wire = BytesMut::new();
+        hmac_only
+            .encode(WireMessage::Heartbeat { seq: 1 }, &mut hmac_wire)
+            .unwrap();
+        assert!(matches!(
+            server.decode(&mut hmac_wire),
+            Err(ProtocolError::InvalidMac)
+        ));
+
+        // Nonce exhaustion at u64::MAX is rejected cleanly.
+        let mut exhausted = MpidbgFrameCodec {
+            tx: CodecMode::AeadChaCha20Poly1305 {
+                key: s.c2s_key,
+                iv: s.c2s_iv,
+                seq: u64::MAX,
+            },
+            rx: CodecMode::Plain,
+        };
+        let mut dummy = BytesMut::new();
+        assert!(matches!(
+            exhausted.encode(WireMessage::Heartbeat { seq: 0 }, &mut dummy),
+            Err(ProtocolError::NonceExhausted)
+        ));
     }
 }

@@ -929,6 +929,34 @@ impl GdbSession {
         Ok(out)
     }
 
+    /// Disassembles `count` instructions starting at `$pc` (works on live targets and core files,
+    /// on both `x86_64` and `aarch64`).
+    pub async fn disassemble_around_pc(&self, count: u32) -> Result<Vec<String>, GdbError> {
+        let n = count.clamp(1, 128);
+        let raw = self.console_capture(&format!("x/{n}i $pc")).await?;
+        let mut lines: Vec<String> = raw
+            .lines()
+            .map(|l| l.trim_end_matches('\r').replace('\t', "    "))
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        if lines.is_empty() {
+            let fallback = self.console_capture("disassemble $pc,+64").await?;
+            lines = fallback
+                .lines()
+                .map(|l| l.trim_end_matches('\r').replace('\t', "    "))
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+        }
+        Ok(lines)
+    }
+
+    /// Reads general-purpose registers via `info registers` (portable across `x86_64`/`aarch64`
+    /// and ELF core files).
+    pub async fn read_registers(&self) -> Result<Vec<(String, String)>, GdbError> {
+        let raw = self.console_capture("info registers").await?;
+        Ok(parse_info_registers_output(&raw))
+    }
+
     /// Device focus when the inferior is stopped in GPU code (`cuda-gdb` / `rocgdb`), else `None`.
     pub async fn gpu_focus(&self) -> Option<mpidbg_protocol::GpuFocusWire> {
         match self.flavor {
@@ -1495,6 +1523,56 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn parses_info_registers_for_x86_64_and_aarch64() {
+        let x86 = "\
+rax            0x2a                42
+rsp            0x7ffc12345670      0x7ffc12345670
+rip            0x401234            0x401234 <main+20>
+";
+        let regs = parse_info_registers_output(x86);
+        assert_eq!(regs.len(), 3);
+        assert_eq!(regs[0], ("rax".into(), "0x2a 42".into()));
+        assert_eq!(regs[1], ("rsp".into(), "0x7ffc12345670 0x7ffc12345670".into()));
+        assert_eq!(regs[2], ("rip".into(), "0x401234 0x401234 <main+20>".into()));
+
+        let arm = "\
+x0             0x1                 1
+sp             0xffffe0001000      0xffffe0001000
+pc             0xaaaa00001234      0xaaaa00001234 <crash_here+16>
+";
+        let aregs = parse_info_registers_output(arm);
+        assert_eq!(aregs.len(), 3);
+        assert_eq!(aregs[0], ("x0".into(), "0x1 1".into()));
+        assert_eq!(aregs[1], ("sp".into(), "0xffffe0001000 0xffffe0001000".into()));
+    }
+}
+
+/// Parses GDB's `info registers` console output into `(name, normalized_value)` pairs.
+pub fn parse_info_registers_output(console: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in console.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((name, rest)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if !name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let val = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !val.is_empty() {
+            out.push((name.to_string(), val));
+        }
+    }
+    out
 }
 
 /// Escapes a filesystem path for GDB commands that do not strip surrounding quotes

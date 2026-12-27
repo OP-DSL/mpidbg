@@ -404,7 +404,7 @@ mpidbg Parallel CLI Commands (prefix any command with `[0-3]` or `@$set` for tem
                                Diff a decomposed array between two jobs (different rank counts ok)
   gpu [focus args]             GPU device focus per rank (dev/SM/warp/lane, block/thread, lane
                                mask); `gpu block (1,0,0) thread (5,0,0)` / rocgdb `gpu lane 3`
-  array <expr> local=6x5 halo=1 grid=cart('g')|4x4 [type=f64 order=c|f where=$val>x slice=k save=a.npy|csv view=heat|table|stats]
+  array <expr> local=6x5 halo=1 grid=cart('g')|4x4 [type=f64 order=c|f where=$val>x slice=k sub=r0:r1[:s],c0:c1[:s] diff=<expr2> save=a.npy|csv view=heat|table|stats]
                                Stitch a block-decomposed array across ranks (halo stripped) into a heatmap/.npy
   comms [translate <c|world> <r>]  Communicators (names from MPI_Comm_set_name), Cartesian grids, RMA windows;
                                pset exprs: comm('ocean')[0..3], cart[*, 0], cart('grid')[1, 0..2]
@@ -419,6 +419,8 @@ mpidbg Parallel CLI Commands (prefix any command with `[0-3]` or `@$set` for tem
   display [<expr>]             Pin an expression to auto-evaluate on every stop (`undisplay <id|all>`)
   until <loc> (u)              Run to `<file:line|function>` via temporary breakpoint
   x[/N[f][u]] <addr_expr>      Raw memory viewer (formats: x d u f c t; units: b h w g)
+  disas [N] (disassemble)      Disassemble N instructions (default 16) at `$pc`, collapsed by rank
+  regs [filter] (info regs)    Cross-rank register view (highlights differing registers)
   stats <expr> (compare)       Cross-rank min/max/mean/sd, NaN/Inf ranks & sparkline (in-tree)
   outliers <expr>              Like stats, then define & focus $outliers (NaN/Inf/>3σ ranks)
   locals                       Rank-deduplicated local variables in current frame
@@ -1260,5 +1262,93 @@ mod tests {
         let dec =
             inspect::format_examined_bytes(&bytes, 2, ExamineFormat::Signed, ExamineUnit::Word);
         assert_eq!(dec, "  +0000: 1  2");
+    }
+
+    #[test]
+    fn parses_and_formats_disas_and_regs() {
+        assert_eq!(
+            parse_debug_command("disas").unwrap().unwrap().cmd,
+            DebugCommand::Disassemble { count: 16 }
+        );
+        assert_eq!(
+            parse_debug_command("disassemble 24").unwrap().unwrap().cmd,
+            DebugCommand::Disassemble { count: 24 }
+        );
+        assert!(parse_debug_command("disas 0").is_err());
+        assert_eq!(
+            parse_debug_command("regs").unwrap().unwrap().cmd,
+            DebugCommand::Registers { filter: None }
+        );
+        assert_eq!(
+            parse_debug_command("regs sp").unwrap().unwrap().cmd,
+            DebugCommand::Registers {
+                filter: Some("sp".into())
+            }
+        );
+        assert_eq!(
+            parse_debug_command("info regs rip").unwrap().unwrap().cmd,
+            DebugCommand::Registers {
+                filter: Some("rip".into())
+            }
+        );
+
+        let dis = inspect::format_disassembly_buckets(vec![
+            (
+                RankSet::from_range(0, 1),
+                AggregatedPayload::Disassembly {
+                    lines: vec!["=> 0x100: nop".into()],
+                },
+            ),
+            (
+                RankSet::singleton(2),
+                AggregatedPayload::Disassembly {
+                    lines: vec!["=> 0x104: ret".into()],
+                },
+            ),
+        ]);
+        assert!(dis.contains("[0-1]:\n  => 0x100: nop"), "{dis}");
+        assert!(dis.contains("[2]:\n  => 0x104: ret"), "{dis}");
+
+        let regs = inspect::format_registers_buckets(
+            vec![
+                (
+                    RankSet::from_range(0, 1),
+                    AggregatedPayload::Registers {
+                        regs: vec![
+                            ("rax".into(), "0x0 0".into()),
+                            ("rsp".into(), "0x1000 0x1000".into()),
+                        ],
+                    },
+                ),
+                (
+                    RankSet::singleton(2),
+                    AggregatedPayload::Registers {
+                        regs: vec![
+                            ("rax".into(), "0x1 1".into()),
+                            ("rsp".into(), "0x1000 0x1000".into()),
+                        ],
+                    },
+                ),
+            ],
+            None,
+        );
+        assert!(regs.contains("rax      (differs):"), "{regs}");
+        assert!(regs.contains("    [0-1]: 0x0 0"), "{regs}");
+        assert!(regs.contains("    [2]: 0x1 1"), "{regs}");
+        assert!(regs.contains("rsp      = 0x1000 0x1000  [0-2]"), "{regs}");
+
+        let filtered = inspect::format_registers_buckets(
+            vec![(
+                RankSet::singleton(0),
+                AggregatedPayload::Registers {
+                    regs: vec![
+                        ("rax".into(), "0x0 0".into()),
+                        ("rsp".into(), "0x1000 0x1000".into()),
+                    ],
+                },
+            )],
+            Some("SP"),
+        );
+        assert!(!filtered.contains("rax") && filtered.contains("rsp"));
     }
 }
