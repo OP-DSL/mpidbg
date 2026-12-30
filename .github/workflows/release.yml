@@ -122,11 +122,68 @@ jobs:
           name: mpidbg-linux-${{ matrix.arch }}
           path: dist/*
 
+  build-vscode:
+    name: VS Code extension (.vsix)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+      - name: Build, test, and package .vsix
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          mkdir -p dist
+          pushd editors/vscode > /dev/null
+          if [[ "${TAG#v}" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            BASE_VER="${BASH_REMATCH[1]}"
+            CUR_VER="$(node -p "require('./package.json').version")"
+            if [ "${CUR_VER}" != "${BASE_VER}" ]; then
+              npm version --no-git-tag-version "${BASE_VER}"
+            fi
+          fi
+          npm ci
+          npm run compile
+          npm test
+          PRE_ARGS=()
+          if [[ "${TAG}" == *-* ]]; then
+            PRE_ARGS+=(--pre-release)
+          fi
+          OUT_VSIX="../../dist/mpidbg-vscode-${TAG}.vsix"
+          npx --yes @vscode/vsce package "${PRE_ARGS[@]}" --out "${OUT_VSIX}"
+          listing="$(unzip -l "${OUT_VSIX}")"
+          echo "$listing"
+          for required in \
+            extension/LICENSE.txt \
+            extension/package.json \
+            extension/out/extension.js \
+            extension/out/panels.js \
+            extension/resources/icon.svg; do
+            grep -q "$required" <<<"$listing" || { echo "::error::missing $required in ${OUT_VSIX}"; exit 1; }
+          done
+          if grep -qE 'extension/(src|node_modules)/' <<<"$listing"; then
+            echo "::error::dev-only files leaked into ${OUT_VSIX}"
+            exit 1
+          fi
+          popd > /dev/null
+          (cd dist && sha256sum "mpidbg-vscode-${TAG}.vsix" > "mpidbg-vscode-${TAG}.vsix.sha256")
+          ls -lh dist/
+          cat dist/*.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mpidbg-vscode
+          path: dist/*
+
   # Publishing runs on the plain runner, not in the manylinux container (which has no `gh`), and is the only job
   # with write access to the repository.
   publish:
     name: Publish GitHub Release
-    needs: build-linux
+    needs: [build-linux, build-vscode]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -134,7 +191,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: mpidbg-linux-*
+          pattern: mpidbg-*
           merge-multiple: true
           path: dist
       - name: Publish GitHub Release

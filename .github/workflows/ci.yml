@@ -78,3 +78,47 @@ jobs:
           if ldd target/debug/mpidbg target/debug/mpidbg-daemon | grep -iE 'ncurses|libssl|libcrypto|zmq|libdw|libelf|libunwind|libbfd|libopcodes|pmix'; then
             echo "::error::forbidden shared-library dependency (see CONTRIBUTING.md, rule 2)"; exit 1
           fi
+
+  vscode-extension:
+    name: VS Code extension (.vsix)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: editors/vscode
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Compile TypeScript
+        run: npm run compile
+      - name: Run panel rendering tests
+        run: npm test
+      - name: Package .vsix
+        run: npm run package
+      - name: Verify .vsix contents
+        run: |
+          vsix="$(ls mpidbg-vscode-*.vsix)"
+          listing="$(unzip -l "$vsix")"
+          echo "$listing"
+          for required in \
+            extension/LICENSE.txt \
+            extension/package.json \
+            extension/out/extension.js \
+            extension/out/panels.js \
+            extension/resources/icon.svg; do
+            grep -q "$required" <<<"$listing" || { echo "::error::missing $required in $vsix"; exit 1; }
+          done
+          if grep -qE 'extension/(src|node_modules)/' <<<"$listing"; then
+            echo "::error::dev-only files leaked into $vsix"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mpidbg-vscode-vsix
+          path: editors/vscode/*.vsix
+          retention-days: 30

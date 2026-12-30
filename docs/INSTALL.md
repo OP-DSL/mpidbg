@@ -113,6 +113,19 @@ can implicitly link Cray MPI libraries into the debugger). On systems without `g
 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` / `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER` and
 `CC`. Without the install step, `target/release/mpidbg` runs in place.
 
+## VS Code extension (Remote-SSH)
+
+Pre-built `mpidbg-vscode-<tag>.vsix` files (with `.sha256` checksums) are attached to every GitHub
+Release, and CI uploads `mpidbg-vscode-vsix` artifacts on pushes to `main` and pull requests.
+Install on the Remote-SSH host via **Extensions → … → Install from VSIX…** or:
+
+```bash
+code --install-extension mpidbg-vscode-<tag>.vsix
+```
+
+See [`editors/vscode/README.md`](../editors/vscode/README.md) for building from source and example
+`.vscode/launch.json` configurations.
+
 ## aarch64 (experimental)
 
 Releases also have an `aarch64` tarball (`...-aarch64-unknown-linux-gnu-experimental.tar.gz`) and wheel. CI builds and
