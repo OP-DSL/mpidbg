@@ -13,18 +13,26 @@ breakpoints, stacks, variables, and the three MPI webview panels locally.
 3. **MPI Message Queues** — circular SVG wait-for deadlock graph, collective mismatch / incomplete
    collective banners, per-rank pending queue table, and **Focus Deadlocked**.
 
-## Build & Install
+## Install
+
+### Pre-built `.vsix` (recommended)
+Download `mpidbg-vscode-<tag>.vsix` from [GitHub Releases](https://github.com/OP-DSL/mpidbg/releases)
+(or the `mpidbg-vscode-vsix` CI artifact from the latest `main` workflow run), then install it on
+your Remote-SSH host via **Extensions → … → Install from VSIX…** or:
+
+```bash
+code --install-extension mpidbg-vscode-<tag>.vsix
+```
+
+### Build from source
 
 ```bash
 cd editors/vscode
-npm install
+npm ci
 npm run compile
 npm test
 npm run package        # produces mpidbg-vscode-0.1.0.vsix
 ```
-
-Install the `.vsix` on your Remote-SSH host via **Extensions → … → Install from VSIX…** (or
-`code --install-extension mpidbg-vscode-0.1.0.vsix`).
 
 Ensure `mpidbg` and `mpidbg-daemon` are on `PATH` on the remote host, or set `mpidbg.binaryPath`
 in Remote Settings.
